@@ -165,6 +165,7 @@ wms-logistics-system/
 cd backend
 npm install
 npx prisma generate
+npx prisma db push
 npx prisma db seed
 npm run db:seed-demo
 npm test        # Chạy Jest Unit Test (26/26 tests trong __tests__/stockValidation.test.js)
