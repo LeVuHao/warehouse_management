@@ -122,7 +122,7 @@ wms-logistics-system/
 │   │   ├── schema.prisma                      # Neon PostgreSQL Schema (role mặc định: admin)
 │   │   ├── seed.js                            # Seed 1 tài khoản admin, 22 SP (3 nhóm), 9 NCC, 6 kệ / 3 Zones
 │   │   └── seed_demo_ai.js                    # Seed lịch sử xuất/nhập, PN_IN_TRANSIT_01 & ai_feedback_logs
-│   └── __tests__/stockValidation.test.js      # Bộ Unit Test Jest (22/22 test cases)
+│   └── __tests__/stockValidation.test.js      # Bộ Unit Test Jest (23/23 test cases)
 └── frontend/
     └── src/
         ├── lib/api.js                         # Axios client (mặc định http://localhost:5001/api) + JWT refresh
@@ -165,9 +165,10 @@ wms-logistics-system/
 cd backend
 npm install
 npx prisma generate
+npx prisma db push
 npx prisma db seed
 npm run db:seed-demo
-npm test        # Chạy Jest Unit Test (22/22 tests trong __tests__/stockValidation.test.js)
+npm test        # Chạy Jest Unit Test (23/23 tests trong __tests__/stockValidation.test.js)
 npm run dev
 ```
 
