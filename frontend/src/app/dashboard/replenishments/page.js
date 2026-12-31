@@ -41,6 +41,7 @@ export default function ReplenishmentPage() {
   const [aiError, setAiError] = useState('');
   const [showAiPanel, setShowAiPanel] = useState(false);
   const [selectedSupByIndex, setSelectedSupByIndex] = useState({});
+  const [customQtyByProduct, setCustomQtyByProduct] = useState({});
   const [dismissedAiIds, setDismissedAiIds] = useState({});
 
   const loadSuggestions = async () => {
@@ -64,10 +65,16 @@ export default function ReplenishmentPage() {
     setAiError('');
     setShowAiPanel(true);
     setSelectedSupByIndex({});
+    setCustomQtyByProduct({});
     setDismissedAiIds({});
     try {
       const res = await api.get(`/inventory/replenishments/ai-suggest?scenario=${currentScenario}`);
       setAiSuggestions(res.data);
+      const initQty = {};
+      (res.data?.suggestions || []).forEach((item) => {
+        initQty[item.product_id] = item.suggested_qty;
+      });
+      setCustomQtyByProduct(initQty);
     } catch (err) {
       setAiError(err.response?.data?.error || 'Không thể kết nối Gemini AI. Kiểm tra GEMINI_API_KEY.');
     } finally {
@@ -143,12 +150,17 @@ export default function ReplenishmentPage() {
     const chosenSupplierName = activeSup?.supplier_name || s.supplier_name;
     const chosenPrice = activeSup?.contract_price ?? s.estimated_price;
     const chosenLeadTime = activeSup?.effective_lead_time ?? s.lead_time_days ?? 2;
-    const isModified = activeSup && activeSup.rank > 1;
+    const rawQty = customQtyByProduct[s.product_id];
+    const parsedQty = rawQty !== undefined && rawQty !== '' ? Math.max(1, Math.round(Number(rawQty))) : Number(s.suggested_qty || 1);
+    const finalQty = Number.isFinite(parsedQty) ? parsedQty : Number(s.suggested_qty || 1);
+    const qtyModified = finalQty !== Number(s.suggested_qty || 0);
+    const supModified = Boolean(activeSup && activeSup.rank > 1);
+    const isModified = qtyModified || supModified;
 
     const draft = {
       supplierId: chosenSupplierId,
       supplierName: chosenSupplierName,
-      note: `Phiếu nhập từ AI (${chosenSupplierName}${isModified ? ` - Rank #${activeSup.rank}` : ' - Top #1'}): ${s.reason}`,
+      note: `Phiếu nhập từ AI (${chosenSupplierName}${supModified ? ` - Rank #${activeSup.rank}` : ' - Top #1'}${qtyModified ? ` - Chủ kho chỉnh ${s.suggested_qty}→${finalQty}` : ''}): ${s.reason}`,
       estimatedDeliveryDays: chosenLeadTime,
       items: [
         {
@@ -156,12 +168,17 @@ export default function ReplenishmentPage() {
           product_name: s.product_name,
           product_code: s.product_code || `SP-${s.product_id}`,
           unit: s.unit || 'cái',
-          quantity: s.suggested_qty,
+          quantity: finalQty,
           unit_price: chosenPrice,
           category: s.category || 'Hàng hóa',
         },
       ],
     };
+
+    const noteParts = [];
+    if (supModified) noteParts.push(`Chọn NCC #${activeSup.rank} (${chosenSupplierName}) thay vì #1`);
+    if (qtyModified) noteParts.push(`Chỉnh SL ${s.suggested_qty} -> ${finalQty}`);
+    if (noteParts.length === 0) noteParts.push(`Chấp nhận khuyến nghị AI #1 (${chosenSupplierName})`);
 
     api
       .post('/inventory/ai-feedback', {
@@ -171,10 +188,8 @@ export default function ReplenishmentPage() {
         scenario: currentScenario,
         user_action: isModified ? 'MODIFIED' : 'ACCEPTED',
         recommended_value: s.suggested_qty,
-        final_value: s.suggested_qty,
-        note: isModified
-          ? `Chọn NCC #${activeSup.rank} (${chosenSupplierName}) thay vì #1`
-          : `Chấp nhận khuyến nghị AI #1 (${chosenSupplierName})`,
+        final_value: finalQty,
+        note: noteParts.join(' | '),
       })
       .catch(() => {});
 
@@ -486,13 +501,32 @@ export default function ReplenishmentPage() {
                       <div className="flex flex-col items-start justify-between gap-3 border-t border-slate-100 pt-3 dark:border-slate-800 sm:flex-row sm:items-center lg:flex-col lg:items-end lg:border-t-0 lg:pt-0">
                         <div className="text-left lg:text-right">
                           <p className="text-xs font-medium uppercase tracking-wider text-slate-400">
-                            {isHold ? 'Quyết định AI' : 'Số lượng đề xuất'}
+                            {isHold ? 'Quyết định AI' : 'Số lượng đặt (có thể chỉnh)'}
                           </p>
-                          <p className={`text-lg font-extrabold ${isHold ? 'text-slate-500' : 'text-purple-700 dark:text-purple-300'}`}>
-                            {isHold ? 'Hoãn nhập (0)' : `+${s.suggested_qty} ${s.unit || 'sản phẩm'}`}
-                          </p>
-                          <p className="text-xs text-slate-400">
-                            ~{formatCurrency(Number(activePrice || 0) * Number(s.suggested_qty || 0))}
+                          {isHold ? (
+                            <p className="text-lg font-extrabold text-slate-500">Hoãn nhập (0)</p>
+                          ) : (
+                            <div className="mt-1 flex items-center gap-1.5 lg:justify-end">
+                              <input
+                                type="number"
+                                min={1}
+                                value={customQtyByProduct[s.product_id] ?? s.suggested_qty}
+                                onChange={(e) =>
+                                  setCustomQtyByProduct((prev) => ({
+                                    ...prev,
+                                    [s.product_id]: e.target.value,
+                                  }))
+                                }
+                                className="w-20 rounded-lg border border-purple-300 bg-white px-2 py-1 text-right text-sm font-extrabold text-purple-700 focus:border-purple-500 focus:outline-none dark:border-purple-700 dark:bg-slate-800 dark:text-purple-200"
+                              />
+                              <span className="text-xs font-semibold text-slate-500">{s.unit || 'sp'}</span>
+                            </div>
+                          )}
+                          <p className="mt-0.5 text-xs text-slate-400">
+                            {!isHold && Number(customQtyByProduct[s.product_id] ?? s.suggested_qty) !== Number(s.suggested_qty)
+                              ? `Gốc AI: ${s.suggested_qty} • `
+                              : ''}
+                            ~{formatCurrency(Number(activePrice || 0) * Number(customQtyByProduct[s.product_id] ?? s.suggested_qty ?? 0))}
                           </p>
                         </div>
 

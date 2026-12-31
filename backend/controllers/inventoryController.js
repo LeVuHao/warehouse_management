@@ -704,94 +704,67 @@ exports.getBellNotifications = async (req, res) => {
   }
 };
 
-// GET /api/inventory/replenishments/suggestions
+// GET /api/inventory/replenishments/suggestions — Sử dụng chung 1 nguồn sự thật calculateDynamicInventoryRisk()
 exports.getReplenishmentSuggestions = async (req, res) => {
   try {
     const rawScenario = req.query.scenario || req.headers['x-scenario'] || 'NORMAL';
     const scenarioCfg = resolveScenarioConfig(rawScenario);
-    const isRainySeason = scenarioCfg.key === 'RAINY_SEASON';
 
     const payload = await responseCache.getOrSet(`rep-suggestions:${scenarioCfg.key}`, 20000, async () => {
-      const lowStockProducts = await prisma.$queryRaw`
-        SELECT "product_id"::int, "product_code", "product_name", "unit", "category",
-               "current_stock"::int, "min_stock"::int
-        FROM "v_stock_balance"
-        WHERE "current_stock" < "min_stock"
-        ORDER BY "product_code" ASC
-      `;
+      const riskResult = await calculateDynamicInventoryRisk({ scenario: scenarioCfg.key, prismaInstance: prisma });
+      const candidates = (riskResult.all_products || []).filter(
+        (p) => (p.current_stock < p.min_stock || p.is_below_rop || p.decision_mode === 'AUTO_ORDER') &&
+               p.decision_mode !== 'HOLD_ORDER' &&
+               p.suggested_qty > 0 &&
+               p.supplier_id
+      );
 
-      if (lowStockProducts.length === 0) {
-        return { suggestions: [], total_suppliers: 0, total_items: 0, scenario: scenarioCfg.key };
-      }
-
-      const lowStockIds = lowStockProducts.map((p) => Number(p.product_id));
-      const [fallbackSupplier, qualityMap, learnedPrefs, allLinks] = await Promise.all([
-        prisma.supplier.findFirst({ where: { is_active: true }, orderBy: { name: 'asc' } }),
-        getSupplierQualityMap(prisma),
-        learnWarehousePreferences(prisma),
-        prisma.supplierProductPrice.findMany({
-          where: { product_id: { in: lowStockIds }, supplier: { is_active: true } },
-          include: { supplier: true },
-          orderBy: { contract_price: 'asc' },
-        }),
-      ]);
-
-      const linksByProduct = new Map();
-      for (const lnk of allLinks) {
-        if (!linksByProduct.has(lnk.product_id)) linksByProduct.set(lnk.product_id, []);
-        linksByProduct.get(lnk.product_id).push(lnk);
+      if (candidates.length === 0) {
+        return {
+          suggestions: [],
+          total_suppliers: 0,
+          total_items: 0,
+          scenario: scenarioCfg.key,
+          learned_profile: riskResult.learned_profile,
+        };
       }
 
       const suggestionsBySupplier = new Map();
-
-      for (const product of lowStockProducts) {
-        const links = linksByProduct.get(product.product_id) || [];
-
-        const ranked = rankSuppliersForProduct(links, qualityMap, scenarioCfg, Number(product.current_stock) === 0, learnedPrefs);
-        const topSup = ranked[0];
-        const supplier = topSup
-          ? { id: topSup.supplier_id, name: topSup.supplier_name, phone: topSup.supplier_phone }
-          : fallbackSupplier;
-        if (!supplier) continue;
-
-        const seasonal = getSeasonalProductRole(product);
-        const safetyMultiplier = isRainySeason ? seasonal.rainySafetyFactor : scenarioCfg.safetyMultiplier;
-        const shortage = Math.max(0, Number(product.min_stock) - Number(product.current_stock));
-        const safetyBuffer = Math.ceil(Number(product.min_stock) * (safetyMultiplier - 1));
-        const targetMult = isRainySeason && seasonal.role === 'HUMIDITY_SENSITIVE' ? 1.3 : 2 * safetyMultiplier;
-        const suggestedQty = Math.max(
-          shortage + safetyBuffer,
-          Math.ceil(Number(product.min_stock) * targetMult) - Number(product.current_stock)
-        );
-        const unitPrice = topSup ? Number(topSup.contract_price) : 0;
-        const leadTimeDays = topSup ? Number(topSup.effective_lead_time) : 2;
-        const estimatedAmount = suggestedQty * unitPrice;
-
-        if (!suggestionsBySupplier.has(supplier.id)) {
-          suggestionsBySupplier.set(supplier.id, {
-            supplier_id: supplier.id,
-            supplier_name: supplier.name,
-            supplier_phone: supplier.phone,
+      for (const item of candidates) {
+        if (!suggestionsBySupplier.has(item.supplier_id)) {
+          suggestionsBySupplier.set(item.supplier_id, {
+            supplier_id: item.supplier_id,
+            supplier_name: item.supplier_name,
+            supplier_phone: item.supplier_phone || '',
             items: [],
             total_estimated_amount: 0,
             max_lead_time_days: 0,
           });
         }
 
-        const group = suggestionsBySupplier.get(supplier.id);
+        const shortage = Math.max(0, Number(item.min_stock) - Number(item.current_stock));
+        const unitPrice = Number(item.contract_price || 0);
+        const leadTimeDays = Number(item.effective_lead_time || 2);
+        const estimatedAmount = Number(item.suggested_qty) * unitPrice;
+
+        const group = suggestionsBySupplier.get(item.supplier_id);
         group.items.push({
-          product_id: product.product_id,
-          product_code: product.product_code,
-          product_name: product.product_name,
-          unit: product.unit,
-          category: product.category,
-          current_stock: Number(product.current_stock),
-          min_stock: Number(product.min_stock),
+          product_id: item.product_id,
+          product_code: item.product_code,
+          product_name: item.product_name,
+          unit: item.unit,
+          category: item.category,
+          current_stock: Number(item.current_stock),
+          incoming_stock: Number(item.incoming_stock || 0),
+          min_stock: Number(item.min_stock),
+          dynamic_rop: Number(item.dynamic_rop || item.min_stock),
           shortage,
-          suggested_qty: suggestedQty,
+          suggested_qty: Number(item.suggested_qty),
           unit_price: unitPrice,
           estimated_amount: estimatedAmount,
           lead_time_days: leadTimeDays,
+          decision_mode: item.decision_mode,
+          velocity_method: item.velocity_method,
         });
         group.total_estimated_amount += estimatedAmount;
         group.max_lead_time_days = Math.max(group.max_lead_time_days, leadTimeDays);
@@ -802,6 +775,8 @@ exports.getReplenishmentSuggestions = async (req, res) => {
         suggestions,
         total_suppliers: suggestions.length,
         total_items: suggestions.reduce((sum, supplier) => sum + supplier.items.length, 0),
+        scenario: scenarioCfg.key,
+        learned_profile: riskResult.learned_profile,
       };
     });
 
@@ -913,92 +888,29 @@ exports.sendLowStockEmail = async (req, res) => {
   }
 };
 
-// ── Gemini AI: Gợi ý đặt hàng bổ sung thông minh (Chuỗi cung ứng + AI) ──────
+// ── Gemini AI: Gợi ý đặt hàng bổ sung thông minh (1 nguồn sự thật: calculateDynamicInventoryRisk) ──
 exports.getAiReplenishmentSuggestions = async (req, res) => {
   try {
     const rawScenario = req.query.scenario || req.headers['x-scenario'] || 'NORMAL';
     const scenarioCfg = resolveScenarioConfig(rawScenario);
     const isRainySeason = scenarioCfg.key === 'RAINY_SEASON';
 
-    // 1. Lấy toàn bộ danh sách sản phẩm từ v_stock_balance để bao gồm cả hàng thiếu dưới min_stock, hàng đang về & đồ khô đạt ngưỡng 20% mùa mưa
-    let allRows = [];
-    try {
-      allRows = await prisma.$queryRaw`
-        SELECT "product_id", "product_code", "product_name", "unit", "category",
-               "min_stock"::int, "current_stock"::int,
-               ("min_stock" - "current_stock")::int AS "shortage"
-        FROM "v_stock_balance"
-        ORDER BY "shortage" DESC
-      `;
-    } catch {
-      allRows = await prisma.$queryRaw`
-        SELECT
-          p.id            AS product_id,
-          p.product_code  AS product_code,
-          p.name          AS product_name,
-          p.unit          AS unit,
-          p.category      AS category,
-          p.min_stock,
-          COALESCE(SUM(id2.quantity - COALESCE(ed.exported, 0)), 0) AS current_stock,
-          (p.min_stock - COALESCE(SUM(id2.quantity - COALESCE(ed.exported, 0)), 0)) AS shortage
-        FROM products p
-        LEFT JOIN import_details id2 ON id2.product_id = p.id
-          AND EXISTS (SELECT 1 FROM import_receipts ir WHERE ir.id = id2.receipt_id AND ir.status = 'COMPLETED')
-        LEFT JOIN (
-          SELECT product_id, SUM(quantity) AS exported
-          FROM export_details ed2
-          JOIN export_receipts er ON er.id = ed2.receipt_id AND er.status = 'COMPLETED'
-          GROUP BY product_id
-        ) ed ON ed.product_id = p.id
-        WHERE p.is_active = true
-        GROUP BY p.id, p.product_code, p.name, p.unit, p.category, p.min_stock
-        ORDER BY shortage DESC
-      `;
-    }
+    const riskResult = await calculateDynamicInventoryRisk({ scenario: scenarioCfg.key, prismaInstance: prisma });
+    const learnedPrefs = riskResult.learned_profile;
 
-    const [
-      velocityMap,
-      qualityMap,
-      incomingMap,
-      lastImportMap,
-      zoneCapMap,
-      learnedPrefs,
-      supplierPrices,
-      recentImports,
-      defaultActiveSupplier,
-    ] = await Promise.all([
-      getProductWeightedVelocityMap(prisma),
-      getSupplierQualityMap(prisma),
-      getIncomingStockMap(prisma),
-      getLastImportQtyMap(prisma),
-      getZoneShelfCapacityMap(prisma),
-      learnWarehousePreferences(prisma),
-      prisma.supplierProductPrice.findMany({
-        where: { supplier: { is_active: true } },
-        include: { supplier: true },
-        orderBy: { contract_price: 'asc' },
-      }),
-      prisma.importDetail.findMany({
-        where: { import_receipt: { status: 'COMPLETED' } },
-        include: { import_receipt: { include: { supplier: true } } },
-        orderBy: { import_receipt: { import_date: 'desc' } },
-        take: 60,
-      }),
-      prisma.supplier.findFirst({ where: { is_active: true }, orderBy: { id: 'asc' } }),
-    ]);
+    const targetProducts = (riskResult.all_products || [])
+      .filter((p) => {
+        const rainyDryTrigger =
+          isRainySeason &&
+          p.seasonal_role === 'DRY_STOCKPILE' &&
+          p.last_import_qty > 0 &&
+          p.current_stock <= p.last_import_qty * 0.2;
+        return p.current_stock < p.min_stock || p.is_below_rop || p.incoming_stock > 0 || rainyDryTrigger;
+      })
+      .sort((a, b) => (b.is_risk_48h ? 1 : 0) - (a.is_risk_48h ? 1 : 0) || a.days_to_stockout - b.days_to_stockout)
+      .slice(0, 20);
 
-    const lowStockRows = (allRows || []).filter((r) => {
-      const pId = Number(r.product_id);
-      const stock = Math.max(0, Number(r.current_stock || 0));
-      const minStock = Math.max(1, Number(r.min_stock || 10));
-      const inc = incomingMap.get(pId)?.qty || 0;
-      const lastImp = lastImportMap.get(pId)?.qty || 0;
-      const role = getSeasonalProductRole(r).role;
-      const rainyDryTrigger = isRainySeason && role === 'DRY_STOCKPILE' && lastImp > 0 && stock <= lastImp * 0.20;
-      return stock < minStock || inc > 0 || rainyDryTrigger;
-    }).slice(0, 20);
-
-    if (lowStockRows.length === 0) {
+    if (targetProducts.length === 0) {
       return res.json({
         message: 'Kho hàng an toàn: Không có sản phẩm nào chạm ngưỡng bổ sung hoặc kích hoạt mùa mưa.',
         low_stock_count: 0,
@@ -1006,6 +918,7 @@ exports.getAiReplenishmentSuggestions = async (req, res) => {
         suggestions: [],
       });
     }
+
     const now = new Date();
     const dayOfWeek = now.getDay();
     const isWeekendSurge = dayOfWeek === 5 || dayOfWeek === 6 || dayOfWeek === 0;
@@ -1013,155 +926,63 @@ exports.getAiReplenishmentSuggestions = async (req, res) => {
     const dayNames = ['Chủ Nhật', 'Thứ Hai', 'Thứ Ba', 'Thứ Tư', 'Thứ Năm', 'Thứ Sáu', 'Thứ Bảy'];
     const currentDayName = dayNames[dayOfWeek];
 
-    // 6. Tính toán các chỉ số Kho + Học tập + Tự ra quyết định + XAI Trace
-    const enrichedProducts = lowStockRows.map((row) => {
-      const pId = Number(row.product_id);
-      const currentStock = Math.max(0, Number(row.current_stock || 0));
-      const minStock = Math.max(1, Number(row.min_stock || 10));
-      const shortage = Math.max(0, minStock - currentStock);
-      const seasonal = getSeasonalProductRole(row);
-
-      const incomingInfo = incomingMap.get(pId) || { qty: 0, receipts: [] };
-      const incomingStock = incomingInfo.qty;
-      const lastImportInfo = lastImportMap.get(pId) || { qty: 0, date: null, receipt_code: '' };
-      const zoneCap = zoneCapMap.get(row.category || 'Chung');
-      const shelfFreeCapacity = zoneCap ? zoneCap.free : null;
-
-      const velStats = velocityMap.get(pId);
-      const hasHistory = Boolean(velStats && velStats.wmaVelocity > 0);
-      const baseVelocity = hasHistory
-        ? velStats.wmaVelocity
-        : Number(Math.max(1, minStock / 10).toFixed(1));
-
-      const isFreshOrBeverage = row.category === 'Thực phẩm tươi sống' || row.category === 'Đồ uống và bánh kẹo';
-      let demandMultiplier = 1.0;
-      if (isRainySeason) {
-        demandMultiplier = seasonal.rainyDemandFactor;
-      } else if (isWeekendScenario && isFreshOrBeverage) {
-        demandMultiplier = scenarioCfg.demandMultiplier > 1 ? scenarioCfg.demandMultiplier : 1.3;
-      }
-      const forecastVelocity = Number((baseVelocity * demandMultiplier).toFixed(2));
-
-      const candidateLinks = supplierPrices.filter((sp) => sp.product_id === pId);
-      const isUrgentNeed = currentStock === 0 || (forecastVelocity > 0 && currentStock / forecastVelocity <= 2.5);
-      const rankedSuppliers = rankSuppliersForProduct(candidateLinks, qualityMap, scenarioCfg, isUrgentNeed, learnedPrefs);
-
-      const topSup = rankedSuppliers[0];
-      const recentImport = recentImports.find((imp) => imp.product_id === pId);
-
-      const supplierId = topSup?.supplier_id || recentImport?.import_receipt?.supplier_id || defaultActiveSupplier?.id || 1;
-      const supplierName = topSup?.supplier_name || recentImport?.import_receipt?.supplier?.name || defaultActiveSupplier?.name || 'Nhà cung cấp đối tác';
-      const contractPrice = topSup ? Number(topSup.contract_price) : (recentImport ? Number(recentImport.unit_price) : 50000);
-      const distanceKm = topSup?.distance_km ?? 20;
-      const baseLeadTime = topSup?.base_lead_time || 2;
-      const leadTimeDays = topSup?.effective_lead_time || baseLeadTime;
-
-      const safetyMultiplier = isRainySeason ? seasonal.rainySafetyFactor : scenarioCfg.safetyMultiplier;
-      const safetyStock = Math.ceil(minStock * 0.4 * safetyMultiplier);
-      const reorderPoint = Math.ceil((forecastVelocity * leadTimeDays) + safetyStock);
-      const runoutDays = forecastVelocity > 0 ? Number((currentStock / forecastVelocity).toFixed(1)) : 999;
-
-      const coverDays = isRainySeason && seasonal.role === 'HUMIDITY_SENSITIVE' ? 5 : (isRainySeason && seasonal.role === 'DRY_STOCKPILE' ? 14 : 10);
-      const rawNeeded = Math.max(
-        0,
-        reorderPoint - (currentStock + incomingStock) + Math.ceil(forecastVelocity * coverDays)
-      );
-      const biasedQty = Math.round(rawNeeded * (learnedPrefs?.order_qty_bias || 1.0));
-      const baseSuggestedQty = shelfFreeCapacity !== null && shelfFreeCapacity > 0
-        ? Math.min(biasedQty, Math.max(0, shelfFreeCapacity))
-        : biasedQty;
-
-      const autoEval = evaluateAutonomousDecision({
-        currentStock,
-        incomingStock,
-        dynamicROP: reorderPoint,
-        daysToStockout: runoutDays,
-        bestSup: topSup || { total_score: 75, supplier_name: supplierName },
-        seasonal,
-        shelfFreeCapacity,
-        dailyDemandAdj: forecastVelocity,
-        trendFactor: velStats?.trendFactor || 1.0,
-        suggestedQty: baseSuggestedQty,
-        isBelowROP: currentStock <= reorderPoint,
-        scenarioKey: scenarioCfg.key,
-        lastImportQty: lastImportInfo.qty,
-      });
-      const suggestedQty = autoEval.recommended_auto_qty || baseSuggestedQty;
-
+    const enrichedProducts = targetProducts.map((p) => {
       let priority = 'medium';
-      if (currentStock === 0 || runoutDays <= leadTimeDays) {
+      if (p.current_stock === 0 || p.days_to_stockout <= p.effective_lead_time) {
         priority = 'urgent';
-      } else if (currentStock < minStock) {
+      } else if (p.current_stock < p.min_stock) {
         priority = 'high';
       }
 
+      const shortage = Math.max(0, Number(p.min_stock) - Number(p.current_stock));
       let surgeNote = '';
       if (isRainySeason) {
-        surgeNote = ` [${seasonal.badge}] ${seasonal.rainyAdvice}`;
-      } else if (isWeekendScenario && isFreshOrBeverage) {
-        surgeNote = ` Cao điểm cuối tuần (${currentDayName}): tốc độ xuất tăng x${demandMultiplier}.`;
+        surgeNote = ` [${p.seasonal_badge}] ${p.seasonal_advice}`;
+      } else if (isWeekendScenario && p.category === 'Đồ uống và bánh kẹo') {
+        surgeNote = ` Cao điểm cuối tuần (${currentDayName}): nhu cầu tăng theo mùa vụ.`;
       }
 
       return {
-        product_id: pId,
-        product_code: row.product_code || `SP-${pId}`,
-        product_name: row.product_name,
-        unit: row.unit || 'cái',
-        category: row.category || 'Hàng hóa',
-        current_stock: currentStock,
-        incoming_stock: incomingStock,
-        incoming_receipts: incomingInfo.receipts,
-        last_import_qty: lastImportInfo.qty,
-        last_import_receipt: lastImportInfo.receipt_code,
-        shelf_free_capacity: shelfFreeCapacity,
-        min_stock: minStock,
+        product_id: p.product_id,
+        product_code: p.product_code,
+        product_name: p.product_name,
+        unit: p.unit,
+        category: p.category,
+        current_stock: p.current_stock,
+        incoming_stock: p.incoming_stock,
+        incoming_receipts: p.incoming_receipts,
+        last_import_qty: p.last_import_qty,
+        last_import_receipt: p.last_import_receipt,
+        shelf_free_capacity: p.shelf_free_capacity,
+        min_stock: p.min_stock,
         shortage,
-        daily_velocity: forecastVelocity,
-        base_velocity: baseVelocity,
-        surge_active: isWeekendScenario && isFreshOrBeverage,
-        runout_days: runoutDays,
-        lead_time_days: leadTimeDays,
-        safety_stock: safetyStock,
-        reorder_point: reorderPoint,
-        suggested_qty: autoEval.decision_mode === 'HOLD_ORDER' ? 0 : suggestedQty,
-        supplier_id: supplierId,
-        supplier_name: supplierName,
-        estimated_price: contractPrice,
-        recommended_suppliers: rankedSuppliers.slice(0, 3),
-        seasonal_role: seasonal.role,
-        seasonal_badge: seasonal.badge,
-        seasonal_advice: seasonal.rainyAdvice,
-        decision_mode: autoEval.decision_mode,
-        auto_rule: autoEval.auto_rule || null,
-        decision_label: autoEval.decision_label,
-        quantity_stance: autoEval.quantity_stance,
-        quantity_stance_label: autoEval.quantity_stance_label,
-        decision_reason: autoEval.decision_reason,
+        daily_velocity: p.daily_demand_adj,
+        base_velocity: p.base_velocity,
+        velocity_method: p.velocity_method,
+        std_daily: p.std_daily,
+        safety_stock_method: p.safety_stock_method,
+        surge_active: isWeekendScenario && p.category === 'Đồ uống và bánh kẹo',
+        runout_days: p.days_to_stockout,
+        lead_time_days: p.effective_lead_time,
+        safety_stock: p.dynamic_safety_stock,
+        reorder_point: p.dynamic_rop,
+        suggested_qty: p.suggested_qty,
+        supplier_id: p.supplier_id,
+        supplier_name: p.supplier_name,
+        estimated_price: p.contract_price,
+        recommended_suppliers: p.recommended_suppliers,
+        seasonal_role: p.seasonal_role,
+        seasonal_badge: p.seasonal_badge,
+        seasonal_advice: p.seasonal_advice,
+        decision_mode: p.decision_mode,
+        auto_rule: p.auto_rule,
+        decision_label: p.decision_label,
+        quantity_stance: p.quantity_stance,
+        quantity_stance_label: p.quantity_stance_label,
+        decision_reason: p.decision_reason,
         priority,
-        xai_trace: {
-          inputs: {
-            current_stock: currentStock,
-            incoming_stock: incomingStock,
-            shelf_free_capacity: shelfFreeCapacity,
-            min_stock: minStock,
-            export_30d_total: velStats?.totalQty30 || 0,
-            distance_km: distanceKm,
-            base_lead_time: baseLeadTime,
-            scenario: scenarioCfg.label,
-          },
-          steps: [
-            hasHistory
-              ? `WMA(30d) = (0.5×${velStats.avg7} + 0.3×${velStats.avg8_15} + 0.2×${velStats.avg16_30}) × Trend(${velStats.trendFactor}) = ${baseVelocity}/ngày`
-              : `Chưa có lịch sử xuất 30d ➔ Tốc độ ước lượng = ${baseVelocity}/ngày`,
-            `D_adj = ${baseVelocity} × K_mùa_vụ(${demandMultiplier}) [${seasonal.badge}] = ${forecastVelocity}/ngày`,
-            `Tồn đang về = ${incomingStock} | Chỗ trống kệ = ${shelfFreeCapacity ?? 'N/A'}`,
-            topSup
-              ? `NCC #1 (Trọng số đã học): ${topSup.supplier_name} (Điểm ${topSup.total_score}/100 - ${topSup.reason_tag})`
-              : `NCC mặc định: ${supplierName}`,
-            `ROP_động = ⌈(${forecastVelocity} × ${leadTimeDays}) + ${safetyStock}⌉ = ${reorderPoint} ➔ ${autoEval.decision_label}`,
-          ],
-        },
-        baseline_reason: `${autoEval.decision_reason}${surgeNote}`,
+        xai_trace: p.xai_trace,
+        baseline_reason: `${p.decision_reason}${surgeNote}`,
       };
     });
 
@@ -1172,7 +993,7 @@ exports.getAiReplenishmentSuggestions = async (req, res) => {
 
     return res.json({
       generated_at: new Date().toISOString(),
-      low_stock_count: lowStockRows.length,
+      low_stock_count: targetProducts.length,
       ai_engine: suggestions[0]?.ai_engine || 'rule-based-fallback',
       learned_profile: learnedPrefs,
       market_context: {

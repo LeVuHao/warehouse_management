@@ -13,6 +13,8 @@ const {
   evaluateAutonomousDecision,
   computeExpiryDiscountRule,
   holtDoubleExpForecast,
+  computeDynamicSafetyStock,
+  allocateZoneShelfCapacity,
 } = require('../services/inventoryForecastService');
 const {
   buildFewShotExamples,
@@ -120,30 +122,96 @@ describe('rankSuppliersForProduct', () => {
 });
 
 describe('computePreferencesFromLogs', () => {
-  test('learns speed preference boost and qty bias from warehouse feedback', () => {
+  test('learns speed preference boost from real pairwise features & ignores LIQUIDATION/AUTO_EXECUTED', () => {
     const prefs = computePreferencesFromLogs([
       {
         feature_type: 'REPLENISHMENT',
         user_action: 'MODIFIED',
         recommended_value: '100',
         final_value: '90',
-        note: 'Chọn NCC giao nhanh (#2)',
-        supplier: { distance_km: 8 },
+        pairwise_features: { dxSpeed: 0.42, dxPrice: -0.18 },
+        note: 'Chọn NCC #2 giao nhanh',
       },
       {
         feature_type: 'REPLENISHMENT',
         user_action: 'MODIFIED',
         recommended_value: '50',
         final_value: '45',
-        note: 'Ưu tiên nội thành giao nhanh',
-        supplier: { distance_km: 5 },
+        pairwise_features: { dxSpeed: 0.35, dxPrice: -0.12 },
+        note: 'Ưu tiên nội thành',
+      },
+      {
+        feature_type: 'AUTONOMOUS_ORDER',
+        user_action: 'AUTO_EXECUTED',
+        recommended_value: '10',
+        final_value: '10',
+        note: 'Hệ thống tự tạo',
+      },
+      {
+        feature_type: 'LIQUIDATION',
+        user_action: 'ACCEPTED',
+        recommended_value: '5',
+        final_value: '5',
+        note: 'Duyệt giảm 5%',
       },
     ]);
+    expect(prefs.sample_count).toBe(2);
+    expect(prefs.feature_based_samples).toBe(2);
     expect(prefs.speed_bias).toBeGreaterThan(0);
     expect(prefs.learned_normal_weights.speed).toBeGreaterThan(0.25);
     expect(prefs.order_qty_bias).toBe(0.9);
     expect(prefs.learning_algorithm).toMatch(/Logistic Regression.*L2/);
     expect(typeof prefs.training_loss_bce).toBe('number');
+  });
+
+  test('matches shorthand "#2" note fallback and handles REJECTED conservatively', () => {
+    const prefs = computePreferencesFromLogs([
+      {
+        feature_type: 'REPLENISHMENT',
+        user_action: 'MODIFIED',
+        recommended_value: '50',
+        final_value: '50',
+        note: 'Chọn NCC #2 thay vì #1',
+      },
+      {
+        feature_type: 'REPLENISHMENT',
+        user_action: 'REJECTED',
+        recommended_value: '50',
+        final_value: '0',
+        note: 'Từ chối nhập thêm',
+      },
+    ]);
+    expect(prefs.sample_count).toBe(2);
+    expect(prefs.rejected_count).toBe(1);
+    expect(prefs.speed_bias).toBeGreaterThan(0);
+    expect(prefs.order_qty_bias).toBeLessThan(1.0);
+  });
+});
+
+describe('computeDynamicSafetyStock & allocateZoneShelfCapacity', () => {
+  test('computes statistical safety stock using z * sigma * sqrt(LT) when variance exists', () => {
+    const res = computeDynamicSafetyStock({
+      minStock: 15,
+      stdDaily: 2.0,
+      effectiveLeadTime: 4,
+      safetyFactor: 1.0,
+      isUrgentOrPeak: false,
+    });
+    // ceil(1.28 * 2 * 2) = 6 >= floor(15 * 0.25 = 4)
+    expect(res.value).toBe(6);
+    expect(res.z_score).toBe(1.28);
+    expect(res.method).toMatch(/Statistical/);
+  });
+
+  test('allocates constrained Zone capacity by stockout priority', () => {
+    const zoneCapMap = new Map([['Đồ uống', { max: 100, occupied: 40, free: 60 }]]);
+    const alloc = allocateZoneShelfCapacity([
+      { product_id: 1, category: 'Đồ uống', current_stock: 10, is_risk_48h: false, is_below_rop: true, days_to_stockout: 4, dynamic_rop: 20, raw_suggested_qty: 50, decision_mode: 'SUGGEST_APPROVAL' },
+      { product_id: 2, category: 'Đồ uống', current_stock: 0, is_risk_48h: true, is_below_rop: true, days_to_stockout: 0, dynamic_rop: 25, raw_suggested_qty: 40, decision_mode: 'AUTO_ORDER' },
+    ], zoneCapMap);
+    expect(alloc.get(2).allocated).toBe(40);
+    expect(alloc.get(1).allocated).toBe(20);
+    expect(alloc.get(1).constrained).toBe(true);
   });
 });
 
@@ -240,7 +308,7 @@ describe('Gemini Domain Training & Physical Guardrails', () => {
     expect(text).not.toContain('LIQUIDATION');
   });
 
-  test('applyReplenishmentGuardrails clamps shelf capacity and forces HOLD_ORDER to 0', () => {
+  test('applyReplenishmentGuardrails clamps [0.7x..1.3x] algo bound, shelf capacity and forces HOLD_ORDER to 0', () => {
     const holdRes = applyReplenishmentGuardrails(
       { suggested_qty: 50, chosen_supplier_name: 'Fake NCC' },
       { decision_mode: 'HOLD_ORDER', suggested_qty: 0, shelf_free_capacity: 100, supplier_name: 'Masan', recommended_suppliers: [{ supplier_name: 'Masan' }] }
@@ -248,12 +316,20 @@ describe('Gemini Domain Training & Physical Guardrails', () => {
     expect(holdRes.suggested_qty).toBe(0);
     expect(holdRes.supplier_name).toBe('Masan');
 
-    const capRes = applyReplenishmentGuardrails(
+    const boundRes = applyReplenishmentGuardrails(
       { suggested_qty: 500, chosen_supplier_name: 'Masan', confidence: 0.92 },
       { decision_mode: 'SUGGEST_APPROVAL', suggested_qty: 40, shelf_free_capacity: 60, supplier_name: 'Masan', recommended_suppliers: [{ supplier_name: 'Masan' }] }
     );
-    expect(capRes.suggested_qty).toBe(60);
-    expect(capRes.guardrail_note).toContain('60');
+    // 1.3 * 40 = 52 <= shelf_free_capacity (60)
+    expect(boundRes.suggested_qty).toBe(52);
+    expect(boundRes.guardrail_note).toContain('0.7×..1.3×');
+
+    const capRes = applyReplenishmentGuardrails(
+      { suggested_qty: 100, chosen_supplier_name: 'Masan', confidence: 0.9 },
+      { decision_mode: 'SUGGEST_APPROVAL', suggested_qty: 50, shelf_free_capacity: 55, supplier_name: 'Masan', recommended_suppliers: [{ supplier_name: 'Masan' }] }
+    );
+    expect(capRes.suggested_qty).toBe(55);
+    expect(capRes.guardrail_note).toContain('55');
   });
 
   test('applyExpiryGuardrails enforces OWNER_DECIDE 0% invariant for < 10-month lots', () => {

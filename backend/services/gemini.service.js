@@ -68,27 +68,41 @@ function buildFewShotExamples(feedbackLogs = [], mode = 'REPLENISH') {
 }
 
 /**
- * Guardrail vật lý bắt buộc cho kết quả Gemini Bổ sung hàng
+ * Guardrail vật lý & biên toán học bắt buộc cho kết quả Gemini Bổ sung hàng
  */
 function applyReplenishmentGuardrails(aiItem, product) {
   let finalQty = product.suggested_qty;
-  let guardrailNote = null;
+  const guardrailNotes = [];
 
   if (product.decision_mode === 'HOLD_ORDER') {
     finalQty = 0;
-    guardrailNote = 'Guardrail: Khóa lượng đặt = 0 theo trạng thái HOLD_ORDER.';
+    guardrailNotes.push('Guardrail: Khóa lượng đặt = 0 theo trạng thái HOLD_ORDER.');
   } else if (aiItem?.suggested_qty !== undefined && Number.isFinite(Number(aiItem.suggested_qty))) {
     let candidate = Math.max(0, Math.round(Number(aiItem.suggested_qty)));
+    const algoQty = Math.max(0, Number(product.suggested_qty || 0));
+
+    // Biên toán học [0.7×, 1.3×] quanh kết quả thuật toán ROP/Dynamic để chặn LLM tự bịa công thức
+    if (algoQty > 0) {
+      const minAllowed = Math.max(1, Math.floor(algoQty * 0.7));
+      const maxAllowed = Math.ceil(algoQty * 1.3);
+      if (candidate < minAllowed || candidate > maxAllowed) {
+        const clamped = Math.max(minAllowed, Math.min(maxAllowed, candidate));
+        guardrailNotes.push(`Guardrail: Kẹp lượng LLM (${candidate}) vào biên [0.7×..1.3×] quanh thuật toán (${algoQty}) ➔ ${clamped}.`);
+        candidate = clamped;
+      }
+    }
+
     if (
       product.shelf_free_capacity !== null &&
       product.shelf_free_capacity !== undefined &&
       candidate > product.shelf_free_capacity
     ) {
       candidate = Math.max(0, product.shelf_free_capacity);
-      guardrailNote = `Guardrail: Cắt lượng gợi ý của LLM về trần sức chứa kệ (${candidate}).`;
+      guardrailNotes.push(`Guardrail: Cắt lượng gợi ý của LLM về trần sức chứa kệ (${candidate}).`);
     }
-    if (candidate === 0 && product.suggested_qty > 0 && product.decision_mode !== 'HOLD_ORDER') {
-      finalQty = product.suggested_qty;
+
+    if (candidate === 0 && algoQty > 0) {
+      finalQty = algoQty;
     } else {
       finalQty = candidate;
     }
@@ -114,7 +128,7 @@ function applyReplenishmentGuardrails(aiItem, product) {
     supplier_name: chosenSupplier,
     reasoning_steps: steps,
     confidence: Number(confidence.toFixed(2)),
-    guardrail_note: guardrailNote,
+    guardrail_note: guardrailNotes.length > 0 ? guardrailNotes.join(' | ') : null,
   };
 }
 
@@ -255,7 +269,10 @@ ${JSON.stringify(
       shelf_free_capacity: p.shelf_free_capacity,
       min_stock: p.min_stock,
       daily_velocity: p.daily_velocity,
+      velocity_method: p.velocity_method || 'Adaptive Holt / WMA+Trend',
       dynamic_rop: p.reorder_point,
+      safety_stock: p.safety_stock,
+      algo_suggested_qty: p.suggested_qty,
       estimated_runout_days: p.runout_days,
       seasonal_role: p.seasonal_badge,
       decision_mode: p.decision_mode,
@@ -279,7 +296,7 @@ Hãy tự suy luận theo tiền lệ chủ kho và nguyên tắc kho (không t�
   {
     "product_id": <số>,
     "chosen_supplier_name": "<tên NCC chính xác trong competing_suppliers>",
-    "suggested_qty": <số nguyên >= 0; nếu HOLD_ORDER bắt buộc 0>,
+    "suggested_qty": <số nguyên >= 0 bám theo algo_suggested_qty trong biên ±30% và không vượt shelf_free_capacity; nếu HOLD_ORDER bắt buộc 0>,
     "priority": "urgent|high|medium",
     "confidence": <số từ 0.0 đến 1.0>,
     "reasoning_steps": [

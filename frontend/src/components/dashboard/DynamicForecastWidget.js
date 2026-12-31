@@ -605,7 +605,7 @@ export default function DynamicForecastWidget() {
               <span className="flex items-center gap-1.5">
                 {backtestData && (
                   <span className="rounded-full bg-teal-100 dark:bg-teal-900/60 px-2 py-0.5 text-[10px] font-extrabold text-teal-700 dark:text-teal-200">
-                    Chính xác: {backtestData.accuracy_pct}%
+                    WAPE: {backtestData.wape_pct}%
                   </span>
                 )}
                 {showBacktestPanel ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
@@ -626,11 +626,13 @@ export default function DynamicForecastWidget() {
                     <span className="text-[10px] text-slate-400 block">RMSE: {backtestData.rmse}</span>
                   </div>
                   <div className="rounded-lg bg-white dark:bg-slate-900/60 p-2 text-center border border-teal-100 dark:border-teal-900/40">
-                    <span className="text-[10px] text-slate-400 block">WAPE (%)</span>
+                    <span className="text-[10px] text-slate-400 block">Chính xác (100−WAPE)</span>
                     <span className="font-extrabold text-sm text-emerald-600 dark:text-emerald-400">
-                      {backtestData.wape_pct !== undefined ? `${backtestData.wape_pct}%` : `${backtestData.accuracy_pct}%`}
+                      {backtestData.wape_accuracy_pct !== undefined
+                        ? `${backtestData.wape_accuracy_pct}%`
+                        : `${Math.max(0, 100 - Number(backtestData.wape_pct || 0)).toFixed(1)}%`}
                     </span>
-                    <span className="text-[10px] text-slate-400 block">n = {backtestData.sample_count} SP</span>
+                    <span className="text-[10px] text-slate-400 block">WAPE: {backtestData.wape_pct}%</span>
                   </div>
                   <div className="rounded-lg bg-white dark:bg-slate-900/60 p-2 text-center border border-indigo-100 dark:border-indigo-900/40">
                     <span className="text-[10px] text-slate-400 block">Tin cậy AI (Feedback)</span>

@@ -244,11 +244,19 @@ async function seedDemoAI() {
     pickByCodes(['BK005', 'MP001', 'MP003']),
   ].filter((g) => g.length >= 2);
 
+  // Hàm nhiễu giả ngẫu nhiên tất định theo (dayOffset, productId) để không tạo bước nhảy nhân tạo tại ranh giới Train/Test (-7)
+  const seededNoise = (seed) => {
+    const x = Math.sin(seed * 12.9898 + 78.233) * 43758.5453;
+    return x - Math.floor(x);
+  };
+
   for (let dayOffset = -29; dayOffset <= -1; dayOffset++) {
-    const isRecent7 = dayOffset >= -7;
+    const targetDate = daysFromNow(dayOffset);
+    const dow = targetDate.getDay();
+    const isWeekend = dow === 0 || dow === 5 || dow === 6;
 
     for (let bIdx = 0; bIdx < dispatchGroups.length; bIdx++) {
-      if ((Math.abs(dayOffset) + bIdx) % 2 !== 0 && !isRecent7) continue;
+      if (!isWeekend && (Math.abs(dayOffset) + bIdx) % 2 !== 0) continue;
 
       const group = dispatchGroups[bIdx];
       const lines = [];
@@ -256,14 +264,15 @@ async function seedDemoAI() {
         const info = lotPool.get(prod.id);
         if (!info || info.remaining <= 0) continue;
 
-        let qty = isRecent7 ? 2 : 1;
+        const r = seededNoise(dayOffset * 31 + prod.id * 7 + bIdx);
+        let qty = isWeekend ? (r > 0.45 ? 3 : 2) : (r > 0.65 ? 2 : 1);
         if (rainyAutoBufferTarget.has(prod.product_code)) {
           const cfg = rainyAutoBufferTarget.get(prod.product_code);
           if (info.remaining <= cfg.targetRemain) continue;
-          qty = Math.min(isRecent7 ? 4 : 3, info.remaining - cfg.targetRemain);
+          qty = Math.min(isWeekend ? 4 : 3, info.remaining - cfg.targetRemain);
         } else if (criticalLowCodes.has(prod.product_code)) {
           if (info.remaining <= 5) continue;
-          qty = Math.min(3, info.remaining - 4);
+          qty = Math.min(isWeekend ? 3 : 2, info.remaining - 4);
         } else if (nearExpiryConfig.has(prod.product_code)) {
           const cfg = nearExpiryConfig.get(prod.product_code);
           if (info.remaining <= cfg.remainQty) continue;
@@ -294,21 +303,22 @@ async function seedDemoAI() {
       const info = lotPool.get(p.id);
       if (!info) continue;
 
+      const r = seededNoise(dayOffset * 17 + p.id * 13);
       if (rainyAutoBufferTarget.has(p.product_code)) {
         const cfg = rainyAutoBufferTarget.get(p.product_code);
         if (info.remaining > cfg.targetRemain) {
-          const take = Math.min(4, info.remaining - cfg.targetRemain);
+          const take = Math.min(r > 0.5 ? 3 : 2, info.remaining - cfg.targetRemain);
           miscLines.push({ productId: p.id, lotId: info.lotId, qty: take, price: info.sellPrice });
           info.remaining -= take;
         }
       } else if (criticalLowCodes.has(p.product_code)) {
         if (info.remaining > 5) {
-          const take = Math.min(2, info.remaining - 4);
+          const take = Math.min(r > 0.6 ? 2 : 1, info.remaining - 4);
           miscLines.push({ productId: p.id, lotId: info.lotId, qty: take, price: info.sellPrice });
           info.remaining -= take;
         }
-      } else if (info.remaining > 35 && (p.id % 2 === 0 || isRecent7)) {
-        const take = isRecent7 ? 2 : 1;
+      } else if (info.remaining > 35 && (isWeekend || r > 0.35)) {
+        const take = isWeekend ? (r > 0.5 ? 2 : 1) : 1;
         miscLines.push({ productId: p.id, lotId: info.lotId, qty: take, price: info.sellPrice });
         info.remaining -= take;
       }
@@ -356,6 +366,23 @@ async function seedDemoAI() {
 
   for (const fb of sampleFeedback) {
     await prisma.aiFeedbackLog.create({ data: fb });
+  }
+
+  console.log('4) Synchronizing locations.current_occupied from v_lot_stock...');
+  await prisma.$executeRawUnsafe(`UPDATE locations SET current_occupied = 0;`);
+  const locTotals = await prisma.$queryRaw`
+    SELECT id_lot.location_id::int AS location_id,
+           COALESCE(SUM(GREATEST(0, vls.current_lot_stock)), 0)::int AS occupied
+    FROM v_lot_stock vls
+    JOIN import_details id_lot ON id_lot.id = vls.lot_id
+    WHERE id_lot.location_id IS NOT NULL
+    GROUP BY id_lot.location_id
+  `;
+  for (const row of locTotals) {
+    await prisma.location.update({
+      where: { id: Number(row.location_id) },
+      data: { current_occupied: Number(row.occupied) },
+    });
   }
 
   console.log('[OK] Demo AI Warehouse dataset seeded successfully!');

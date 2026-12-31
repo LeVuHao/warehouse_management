@@ -128,21 +128,125 @@ function sigmoid(z) {
 }
 
 /**
- * Học Hồ sơ Ưu tiên của Kho bằng Online Pairwise Logistic Regression + L2 Regularization
- * Tối ưu trọng số Giá vs Tốc độ trên các cặp phản hồi thủ kho (chống overfit trên tập mẫu nhỏ).
+ * Tính toán độ lệch chuẩn mẫu (Sample/Population Std Dev) cho chuỗi nhu cầu hàng ngày
+ */
+function computeStdDev(values = []) {
+  if (!Array.isArray(values) || values.length < 2) return 0;
+  const mean = values.reduce((a, b) => a + b, 0) / values.length;
+  const variance = values.reduce((s, v) => s + Math.pow(v - mean, 2), 0) / values.length;
+  return Number(Math.sqrt(variance).toFixed(3));
+}
+
+/**
+ * Tồn kho an toàn thống kê theo đúng lý thuyết: SS = z × σ_d × √LT_eff
+ * - Ngày thường: z = 1.28 (mức phục vụ ~90%)
+ * - Mùa mưa / Cuối tuần / Hàng gấp: z = 1.65 (mức phục vụ ~95%)
+ * - Cold-start (chưa có biến thiên σ_d): fallback về min_stock × 0.4 × safetyFactor
+ */
+function computeDynamicSafetyStock({
+  minStock = 10,
+  stdDaily = 0,
+  effectiveLeadTime = 2,
+  safetyFactor = 1.0,
+  isUrgentOrPeak = false,
+}) {
+  const safeMin = Math.max(1, Number(minStock || 10));
+  const safeLt = Math.max(0.5, Number(effectiveLeadTime || 1));
+  const sigma = Math.max(0, Number(stdDaily || 0));
+
+  if (sigma > 0.05) {
+    const z = isUrgentOrPeak ? 1.65 : 1.28;
+    const statisticalSs = Math.ceil(z * sigma * Math.sqrt(safeLt) * (safetyFactor > 1 ? Math.sqrt(safetyFactor) : 1));
+    const floorSs = Math.ceil(safeMin * 0.25);
+    return {
+      value: Math.max(floorSs, statisticalSs),
+      z_score: z,
+      std_daily: Number(sigma.toFixed(2)),
+      method: `Statistical (z=${z} × σ=${sigma.toFixed(2)} × √LT=${Math.sqrt(safeLt).toFixed(2)})`,
+    };
+  }
+
+  const fallbackVal = Math.ceil(safeMin * 0.4 * safetyFactor);
+  return {
+    value: fallbackVal,
+    z_score: null,
+    std_daily: 0,
+    method: `Fallback (min_stock=${safeMin} × 0.4 × K=${safetyFactor})`,
+  };
+}
+
+/**
+ * Phân bổ sức chứa kệ còn trống theo Zone bằng thuật toán Tham lam có ưu tiên rủi ro (Risk-Prioritized Greedy Allocation)
+ * Giải quyết bài toán nhiều SKU cùng chia sẻ giới hạn sức chứa vật lý của 1 Zone kệ.
+ */
+function allocateZoneShelfCapacity(products = [], zoneCapMap = new Map()) {
+  const remainingByZone = new Map();
+  for (const [zone, cap] of zoneCapMap.entries()) {
+    remainingByZone.set(zone, Math.max(0, Number(cap?.free || 0)));
+  }
+
+  // Sắp xếp theo độ khẩn cấp: hết hàng / nguy cơ 48h -> ngày cạn kho nhỏ nhất -> thiếu hụt so với ROP lớn nhất
+  const prioritized = [...products]
+    .filter((p) => p.decision_mode !== 'HOLD_ORDER' && p.raw_suggested_qty > 0)
+    .sort((a, b) => {
+      const urgA = a.current_stock === 0 ? 3 : a.is_risk_48h ? 2 : a.is_below_rop ? 1 : 0;
+      const urgB = b.current_stock === 0 ? 3 : b.is_risk_48h ? 2 : b.is_below_rop ? 1 : 0;
+      if (urgB !== urgA) return urgB - urgA;
+      if (a.days_to_stockout !== b.days_to_stockout) return a.days_to_stockout - b.days_to_stockout;
+      return (b.dynamic_rop - b.current_stock) - (a.dynamic_rop - a.current_stock);
+    });
+
+  const allocatedMap = new Map();
+  for (const p of prioritized) {
+    const zone = p.category || 'Chung';
+    if (!remainingByZone.has(zone)) {
+      allocatedMap.set(p.product_id, { allocated: p.raw_suggested_qty, remainingAfter: null, constrained: false });
+      continue;
+    }
+    const rem = remainingByZone.get(zone);
+    const allocated = Math.min(p.raw_suggested_qty, rem);
+    remainingByZone.set(zone, Math.max(0, rem - allocated));
+    allocatedMap.set(p.product_id, {
+      allocated,
+      remainingBefore: rem,
+      remainingAfter: Math.max(0, rem - allocated),
+      constrained: allocated < p.raw_suggested_qty,
+    });
+  }
+  return allocatedMap;
+}
+
+/**
+ * Học Hồ sơ Ưu tiên của Kho bằng Feature-based Online Pairwise Logistic Regression + L2 Regularization
+ * - Chỉ học từ phản hồi THỦ CÔNG của con người về bổ sung hàng (feature_type chứa REPLENISH, bỏ AUTO_EXECUTED & LIQUIDATION).
+ * - Ưu tiên rút vector chênh lệch đặc trưng THẬT (dxSpeed, dxPrice) giữa NCC được chọn và mặt bằng NCC cạnh tranh của SKU đó;
+ *   chỉ fallback về ghi chú / cự ly khi log cũ không có đủ cặp NCC đối chứng.
  */
 function computePreferencesFromLogs(logs = []) {
-  const total = logs.length;
-  if (total === 0) {
+  const humanReplenishLogs = (logs || []).filter((log) => {
+    const action = String(log.user_action || '').toUpperCase();
+    const ftype = String(log.feature_type || '').toUpperCase();
+    const isHuman = action === 'ACCEPTED' || action === 'MODIFIED' || action === 'REJECTED';
+    const isReplenish = ftype.includes('REPLENISH') || ftype === 'SUPPLIER_RANK';
+    return isHuman && isReplenish;
+  });
+
+  const totalHuman = humanReplenishLogs.length;
+  const totalRaw = (logs || []).length;
+
+  if (totalHuman === 0) {
     return {
       sample_count: 0,
+      raw_log_count: totalRaw,
+      rejected_count: 0,
       speed_bias: 0,
       order_qty_bias: 1.0,
       learned_normal_weights: { ...BASE_WEIGHTS.normal },
       learned_urgent_weights: { ...BASE_WEIGHTS.urgent },
-      preferred_strategy: 'Cân bằng tiêu chuẩn (chưa có dữ liệu hiệu chỉnh)',
-      learned_summary: 'Hệ thống đang dùng bộ trọng số chuẩn; sẵn sàng tự học ngay khi thủ kho phản hồi hoặc chỉnh sửa đề xuất.',
-      learning_algorithm: 'Online Pairwise Logistic Regression + L2 Regularization',
+      preferred_strategy: 'Cân bằng tiêu chuẩn (chưa có phản hồi bổ sung)',
+      learned_summary: 'Hệ thống đang dùng bộ trọng số chuẩn; sẵn sàng tự học ngay khi thủ kho duyệt, chỉnh sửa hoặc từ chối đề xuất nhập hàng.',
+      learning_algorithm: 'Feature-based Online Pairwise Logistic Regression + L2',
+      feature_based_samples: 0,
       l2_lambda: 0.05,
       learning_rate: 0.08,
       training_loss_bce: null,
@@ -151,53 +255,79 @@ function computePreferencesFromLogs(logs = []) {
 
   let speedSignals = 0;
   let priceSignals = 0;
+  let rejectedCount = 0;
+  let featureBasedSamples = 0;
   const qtyRatios = [];
   const pairwiseSamples = [];
 
-  for (const log of logs) {
+  for (const log of humanReplenishLogs) {
     const action = String(log.user_action || '').toUpperCase();
     const note = String(log.note || '').toLowerCase();
     const dist = log.supplier?.distance_km !== undefined ? Number(log.supplier.distance_km) : null;
 
-    if (action === 'MODIFIED' || action === 'ACCEPTED') {
-      const weightSignal = action === 'MODIFIED' ? 1.5 : 0.6;
+    if (action === 'REJECTED') {
+      rejectedCount += 1;
+      // Từ chối nhập -> thiên hướng giảm nhẹ hệ số lượng đặt (thận trọng hơn, không ép về 0)
+      qtyRatios.push(0.85);
+      continue;
+    }
+
+    const weightSignal = action === 'MODIFIED' ? 1.5 : 0.7;
+
+    // 1. Ưu tiên vector đặc trưng thật (chosen vs average competing alternatives)
+    if (log.pairwise_features && Number.isFinite(log.pairwise_features.dxSpeed) && Number.isFinite(log.pairwise_features.dxPrice)) {
+      const dxSpeed = clamp(Number(log.pairwise_features.dxSpeed), -1, 1);
+      const dxPrice = clamp(Number(log.pairwise_features.dxPrice), -1, 1);
+      if (Math.abs(dxSpeed) > 0.01 || Math.abs(dxPrice) > 0.01) {
+        pairwiseSamples.push({ dxSpeed, dxPrice, y: 1, wSample: weightSignal });
+        if (dxSpeed > dxPrice) speedSignals += weightSignal * (dxSpeed - dxPrice);
+        else priceSignals += weightSignal * (dxPrice - dxSpeed);
+        featureBasedSamples += 1;
+      }
+    } else {
+      // 2. Fallback tương thích ngược cho log cũ không gắn đủ đối thủ (sửa luôn lỗi khớp "#2" / "#3")
       const isFastSignal =
         note.includes('nhanh') ||
         note.includes('nội thành') ||
-        note.includes('rank #2') ||
+        /rank\s*#[23]|ncc\s*#[23]|#[23]\b/.test(note) ||
         (dist !== null && dist <= 12);
-      const isCheapSignal = note.includes('rẻ') || note.includes('giá');
+      const isCheapSignal = note.includes('rẻ') || note.includes('giá thấp') || note.includes('tiết kiệm');
 
-      if (isFastSignal) {
-        speedSignals += weightSignal;
-        pairwiseSamples.push({ dxSpeed: 0.35, dxPrice: -0.35, y: 1, wSample: weightSignal });
-      } else if (isCheapSignal) {
-        priceSignals += weightSignal;
-        pairwiseSamples.push({ dxSpeed: -0.35, dxPrice: 0.35, y: 1, wSample: weightSignal });
+      if (isFastSignal && !isCheapSignal) {
+        speedSignals += weightSignal * 0.45;
+        pairwiseSamples.push({ dxSpeed: 0.30, dxPrice: -0.30, y: 1, wSample: weightSignal });
+      } else if (isCheapSignal && !isFastSignal) {
+        priceSignals += weightSignal * 0.45;
+        pairwiseSamples.push({ dxSpeed: -0.30, dxPrice: 0.30, y: 1, wSample: weightSignal });
       } else {
-        pairwiseSamples.push({ dxSpeed: 0.02, dxPrice: -0.02, y: 0.5, wSample: 0.5 });
+        pairwiseSamples.push({ dxSpeed: 0.02, dxPrice: -0.02, y: 0.5, wSample: 0.4 });
       }
+    }
 
-      const rec = Number(log.recommended_value);
-      const fin = Number(log.final_value);
-      if (rec > 0 && fin > 0 && String(log.feature_type || '').includes('REPLENISH')) {
-        qtyRatios.push(clamp(fin / rec, 0.65, 1.4));
-      }
+    const rec = Number(log.recommended_value);
+    const fin = Number(log.final_value);
+    if (rec > 0 && fin > 0) {
+      qtyRatios.push(clamp(fin / rec, 0.65, 1.4));
     }
   }
 
-  // Chạy Online Gradient Ascent tối ưu log-likelihood có chuẩn hóa L2 quanh trọng số nền BASE_WEIGHTS
+  // Online Gradient Ascent tối ưu log-likelihood có chuẩn hóa L2 quanh trọng số nền BASE_WEIGHTS
   const lr = 0.08;
   const l2Lambda = 0.05;
-  let thetaShift = 0; // tham số dịch tuyến tính trên không gian logistic giữa tốc độ & giá
-  const epochs = 12;
+  let thetaShift = 0;
+  const epochs = 15;
 
-  for (let ep = 0; ep < epochs; ep++) {
-    for (const smp of pairwiseSamples) {
-      const margin = thetaShift * (smp.dxSpeed - smp.dxPrice);
-      const pred = sigmoid(margin);
-      const grad = smp.wSample * (smp.y - pred) * (smp.dxSpeed - smp.dxPrice) - l2Lambda * thetaShift;
-      thetaShift += lr * grad;
+  if (pairwiseSamples.length > 0) {
+    const totalWeight = pairwiseSamples.reduce((s, x) => s + x.wSample, 0) || 1;
+    for (let ep = 0; ep < epochs; ep++) {
+      let gradSum = 0;
+      for (const smp of pairwiseSamples) {
+        const diff = smp.dxSpeed - smp.dxPrice;
+        const pred = sigmoid(thetaShift * diff);
+        gradSum += smp.wSample * (smp.y - pred) * diff;
+      }
+      const avgGrad = gradSum / totalWeight - l2Lambda * thetaShift;
+      thetaShift += lr * avgGrad;
     }
   }
 
@@ -208,9 +338,9 @@ function computePreferencesFromLogs(logs = []) {
   }
   const trainingLossBce = pairwiseSamples.length > 0 ? Number((bceSum / pairwiseSamples.length).toFixed(4)) : null;
 
-  const heuristicBias = (speedSignals - priceSignals) * 0.02;
-  const mlDelta = Number((Math.tanh(thetaShift * 0.5) * 0.11).toFixed(3));
-  const netSpeedBias = clamp(Number((0.5 * heuristicBias + 0.5 * mlDelta).toFixed(3)), -0.10, 0.12);
+  const netSpeedBias = pairwiseSamples.length > 0
+    ? clamp(Number((Math.tanh(thetaShift * 1.4) * 0.12).toFixed(3)), -0.10, 0.12)
+    : 0;
 
   const adaptWeights = (base) => {
     const nextSpeed = clamp(Number((base.speed + netSpeedBias).toFixed(3)), 0.15, 0.52);
@@ -232,20 +362,23 @@ function computePreferencesFromLogs(logs = []) {
     : 1.0;
 
   let strategy = 'Cân bằng Giá & Tốc độ';
-  if (netSpeedBias >= 0.03) strategy = 'Ưu tiên NCC giao nhanh nội thành';
-  else if (netSpeedBias <= -0.03) strategy = 'Ưu tiên tối ưu Giá hợp đồng';
+  if (netSpeedBias >= 0.02) strategy = 'Ưu tiên NCC giao nhanh nội thành';
+  else if (netSpeedBias <= -0.02) strategy = 'Ưu tiên tối ưu Giá hợp đồng';
 
-  const summary = `Học L2 từ ${total} phản hồi kho: ${strategy} (trọng số tốc độ ${(learnedNormal.speed * 100).toFixed(0)}% vs giá ${(learnedNormal.price * 100).toFixed(0)}%); hệ số lượng đặt = ${avgQtyBias}x.`;
+  const summary = `Học L2 từ ${totalHuman} phản hồi bổ sung (${featureBasedSamples} cặp đặc trưng thật): ${strategy} (Tốc độ ${(learnedNormal.speed * 100).toFixed(1)}% vs Giá ${(learnedNormal.price * 100).toFixed(1)}%); hệ số lượng đặt = ${avgQtyBias}x${rejectedCount > 0 ? ` (${rejectedCount} lượt từ chối)` : ''}.`;
 
   return {
-    sample_count: total,
+    sample_count: totalHuman,
+    raw_log_count: totalRaw,
+    rejected_count: rejectedCount,
     speed_bias: netSpeedBias,
     order_qty_bias: avgQtyBias,
     learned_normal_weights: learnedNormal,
     learned_urgent_weights: learnedUrgent,
     preferred_strategy: strategy,
     learned_summary: summary,
-    learning_algorithm: 'Online Pairwise Logistic Regression + L2 Regularization',
+    learning_algorithm: 'Feature-based Online Pairwise Logistic Regression + L2',
+    feature_based_samples: featureBasedSamples,
     l2_lambda: l2Lambda,
     learning_rate: lr,
     training_loss_bce: trainingLossBce,
@@ -255,22 +388,71 @@ function computePreferencesFromLogs(logs = []) {
 async function learnWarehousePreferences(prismaInstance = prisma) {
   try {
     const logs = await prismaInstance.aiFeedbackLog.findMany({
+      where: {
+        user_action: { in: ['ACCEPTED', 'MODIFIED', 'REJECTED'] },
+      },
       orderBy: { created_at: 'desc' },
       take: 100,
     });
     const supIds = [...new Set(logs.map((l) => l.supplier_id).filter(Boolean))];
-    let supMap = new Map();
-    if (supIds.length > 0) {
-      const sups = await prismaInstance.supplier.findMany({
-        where: { id: { in: supIds } },
-        select: { id: true, distance_km: true },
-      });
-      supMap = new Map(sups.map((s) => [s.id, s]));
+    const prodIds = [...new Set(logs.map((l) => l.product_id).filter(Boolean))];
+
+    const [sups, links] = await Promise.all([
+      supIds.length > 0
+        ? prismaInstance.supplier.findMany({
+            where: { id: { in: supIds } },
+            select: { id: true, distance_km: true },
+          })
+        : Promise.resolve([]),
+      prodIds.length > 0
+        ? prismaInstance.supplierProductPrice.findMany({
+            where: { product_id: { in: prodIds }, supplier: { is_active: true } },
+            include: { supplier: { select: { id: true, distance_km: true } } },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const supMap = new Map(sups.map((s) => [s.id, s]));
+    const linksByProd = new Map();
+    for (const lnk of links) {
+      if (!linksByProd.has(lnk.product_id)) linksByProd.set(lnk.product_id, []);
+      linksByProd.get(lnk.product_id).push(lnk);
     }
-    const enrichedLogs = logs.map((l) => ({
-      ...l,
-      supplier: l.supplier_id ? supMap.get(l.supplier_id) : null,
-    }));
+
+    const enrichedLogs = logs.map((l) => {
+      let pairwise_features = null;
+      const prodLinks = l.product_id ? linksByProd.get(l.product_id) || [] : [];
+      if (l.supplier_id && prodLinks.length >= 2) {
+        const chosen = prodLinks.find((x) => x.supplier_id === l.supplier_id);
+        const others = prodLinks.filter((x) => x.supplier_id !== l.supplier_id);
+        if (chosen && others.length > 0) {
+          const allPrices = prodLinks.map((x) => Number(x.contract_price || 0)).filter((v) => v > 0);
+          const minPrice = allPrices.length ? Math.min(...allPrices) : 1;
+          const toSpeedNorm = (lnk) => {
+            const effLt = Number(lnk.lead_time_days || 2) * getDistanceMultiplier(Number(lnk.supplier?.distance_km || 20));
+            return clamp((115 - effLt * 22) / 100, 0.25, 1.0);
+          };
+          const toPriceNorm = (lnk) => {
+            const p = Number(lnk.contract_price || 0);
+            return p > 0 ? clamp(minPrice / p, 0.4, 1.0) : 0.7;
+          };
+          const chosenSpeed = toSpeedNorm(chosen);
+          const chosenPrice = toPriceNorm(chosen);
+          const avgOtherSpeed = others.reduce((s, o) => s + toSpeedNorm(o), 0) / others.length;
+          const avgOtherPrice = others.reduce((s, o) => s + toPriceNorm(o), 0) / others.length;
+          pairwise_features = {
+            dxSpeed: Number((chosenSpeed - avgOtherSpeed).toFixed(3)),
+            dxPrice: Number((chosenPrice - avgOtherPrice).toFixed(3)),
+          };
+        }
+      }
+
+      return {
+        ...l,
+        supplier: l.supplier_id ? supMap.get(l.supplier_id) : null,
+        pairwise_features,
+      };
+    });
     return computePreferencesFromLogs(enrichedLogs);
   } catch (err) {
     console.warn('learnWarehousePreferences warning:', err.message);
@@ -386,6 +568,7 @@ async function getZoneShelfCapacityMap(prismaInstance = prisma) {
 
 /**
  * Nguồn đầu ra: Tính tốc độ xuất kho WMA (7d=0.5, 8-15d=0.3, 16-30d=0.2) + TrendFactor
+ * Đồng thời trích xuất chuỗi 30 ngày (dailySeries) và độ lệch chuẩn σ_d để phục vụ Holt & Statistical Safety Stock.
  */
 async function getProductWeightedVelocityMap(prismaInstance = prisma) {
   const now = new Date();
@@ -412,13 +595,23 @@ async function getProductWeightedVelocityMap(prismaInstance = prisma) {
     const pId = row.product_id;
     const qty = Number(row.quantity || 0);
     const expDate = new Date(row.export_receipt.export_date);
-    const daysAgo = Math.max(0, Math.floor((now - expDate) / 86400000));
+    const daysAgo = clamp(Math.floor((now - expDate) / 86400000), 0, 29);
 
     if (!statsMap.has(pId)) {
-      statsMap.set(pId, { qty7: 0, qty8_15: 0, qty16_30: 0, totalQty30: 0 });
+      statsMap.set(pId, {
+        qty7: 0,
+        qty8_15: 0,
+        qty16_30: 0,
+        totalQty30: 0,
+        dailySeries: new Array(30).fill(0),
+        activeDays: new Set(),
+      });
     }
     const entry = statsMap.get(pId);
     entry.totalQty30 += qty;
+    entry.dailySeries[29 - daysAgo] += qty;
+    if (qty > 0) entry.activeDays.add(daysAgo);
+
     if (daysAgo <= 7) entry.qty7 += qty;
     else if (daysAgo <= 15) entry.qty8_15 += qty;
     else entry.qty16_30 += qty;
@@ -439,13 +632,36 @@ async function getProductWeightedVelocityMap(prismaInstance = prisma) {
     }
 
     const wmaVelocity = Number((rawWma * trendFactor).toFixed(2));
+    const stdDaily = computeStdDev(s.dailySeries);
+    const activeDayCount = s.activeDays.size;
+
+    // Adaptive Model Selection: dùng Damped Holt khi SKU có đủ lịch sử (>= 10 ngày có xuất)
+    let forecastVelocity = wmaVelocity;
+    let forecastMethod = 'WMA+Trend (30d)';
+    let holtParams = null;
+
+    if (activeDayCount >= 10) {
+      const holtRes = holtDoubleExpForecast(s.dailySeries, [0.2, 0.4, 0.6], [0.1, 0.2, 0.3], 7, 0.85);
+      // Trộn an toàn 70% Holt + 30% WMA+Trend nếu chênh lệch hợp lý để vừa bám trend vừa chống outlier
+      const blended = clamp(Number((0.7 * holtRes.forecast + 0.3 * wmaVelocity).toFixed(2)), Math.max(0.1, wmaVelocity * 0.5), Math.max(1, wmaVelocity * 1.8));
+      forecastVelocity = blended;
+      forecastMethod = `Adaptive Holt (α=${holtRes.alpha}, β=${holtRes.beta}, φ=0.85)`;
+      holtParams = { alpha: holtRes.alpha, beta: holtRes.beta, damping: 0.85, holt_7d_avg: holtRes.forecast };
+    }
+
     velocityMap.set(pId, {
       avg7: Number(avg7.toFixed(2)),
       avg8_15: Number(avg8_15.toFixed(2)),
       avg16_30: Number(avg16_30.toFixed(2)),
       trendFactor: Number(trendFactor.toFixed(2)),
       wmaVelocity,
+      forecastVelocity,
+      forecastMethod,
+      holtParams,
+      stdDaily,
+      activeDays: activeDayCount,
       totalQty30: s.totalQty30,
+      dailySeries: s.dailySeries,
     });
   }
 
@@ -876,10 +1092,12 @@ async function calculateDynamicInventoryRisk({
     const shelfFreeCapacity = zoneCap ? zoneCap.free : null;
 
     const velStats = velocityMap.get(productId);
-    const hasHistory = Boolean(velStats && velStats.wmaVelocity > 0);
+    const hasHistory = Boolean(velStats && (velStats.forecastVelocity > 0 || velStats.wmaVelocity > 0));
     const baseVelocity = hasHistory
-      ? velStats.wmaVelocity
+      ? (velStats.forecastVelocity || velStats.wmaVelocity)
       : Number(Math.max(0.5, minStock / 15).toFixed(2));
+    const velocityMethod = hasHistory ? (velStats.forecastMethod || 'WMA+Trend (30d)') : 'Fallback (min_stock/15)';
+    const stdDaily = velStats?.stdDaily || 0;
 
     let effectiveDemandFactor = 1.0;
     if (scenarioCfg.key === 'RAINY_SEASON') {
@@ -909,7 +1127,14 @@ async function calculateDynamicInventoryRisk({
 
     const distanceMultiplier = getDistanceMultiplier(bestSup.distance_km);
     const safetyFactor = scenarioCfg.key === 'RAINY_SEASON' ? seasonal.rainySafetyFactor : scenarioCfg.safetyMultiplier;
-    const dynamicSafetyStock = Math.ceil(minStock * 0.4 * safetyFactor);
+    const ssInfo = computeDynamicSafetyStock({
+      minStock,
+      stdDaily: stdDaily * effectiveDemandFactor,
+      effectiveLeadTime: bestSup.effective_lead_time,
+      safetyFactor,
+      isUrgentOrPeak: scenarioCfg.key !== 'NORMAL' || isUrgentNeed,
+    });
+    const dynamicSafetyStock = ssInfo.value;
 
     const dynamicROP = Math.ceil(dailyDemandAdj * bestSup.effective_lead_time + dynamicSafetyStock);
     const daysToStockout = dailyDemandAdj > 0 ? Number((currentStock / dailyDemandAdj).toFixed(1)) : 999;
@@ -935,8 +1160,8 @@ async function calculateDynamicInventoryRisk({
       dynamicROP - (currentStock + incomingStock) + Math.ceil(dailyDemandAdj * targetDaysCover)
     );
     const biasedQty = Math.round(rawNeeded * (learnedPrefs?.order_qty_bias || 1.0));
-    const baseSuggestedQty = shelfFreeCapacity !== null && shelfFreeCapacity > 0
-      ? Math.min(biasedQty, Math.max(0, shelfFreeCapacity))
+    const baseSuggestedQty = shelfFreeCapacity !== null
+      ? (shelfFreeCapacity > 0 ? Math.min(biasedQty, shelfFreeCapacity) : 0)
       : biasedQty;
 
     const autoEval = evaluateAutonomousDecision({
@@ -970,7 +1195,9 @@ async function calculateDynamicInventoryRisk({
       shelf_free_capacity: shelfFreeCapacity,
       min_stock: minStock,
       base_velocity: baseVelocity,
-      velocity_method: hasHistory ? 'WMA+Trend (30d)' : 'Fallback (min_stock/15)',
+      wma_velocity: velStats?.wmaVelocity || baseVelocity,
+      velocity_method: velocityMethod,
+      std_daily: Number((stdDaily * effectiveDemandFactor).toFixed(2)),
       wma_stats: velStats || null,
       daily_demand_adj: dailyDemandAdj,
       seasonal_role: seasonal.role,
@@ -985,7 +1212,10 @@ async function calculateDynamicInventoryRisk({
       contract_price: bestSup.contract_price,
       recommended_suppliers: rankedSuppliers.slice(0, 3),
       dynamic_safety_stock: dynamicSafetyStock,
+      safety_stock_method: ssInfo.method,
+      safety_stock_z: ssInfo.z_score,
       dynamic_rop: dynamicROP,
+      raw_suggested_qty: autoEval.decision_mode === 'HOLD_ORDER' ? 0 : suggestedQty,
       suggested_qty: autoEval.decision_mode === 'HOLD_ORDER' ? 0 : suggestedQty,
       days_to_stockout: daysToStockout,
       is_risk_48h: isRisk48h,
@@ -1014,13 +1244,15 @@ async function calculateDynamicInventoryRisk({
           base_lead_time: bestSup.base_lead_time,
           distance_km: bestSup.distance_km,
           export_30d_total: velStats?.totalQty30 || 0,
+          std_daily: Number((stdDaily * effectiveDemandFactor).toFixed(2)),
         },
         steps: [
           hasHistory
-            ? `WMA(30d) = (0.5×${velStats.avg7} + 0.3×${velStats.avg8_15} + 0.2×${velStats.avg16_30}) × Trend(${velStats.trendFactor}) = ${baseVelocity}/ngày`
+            ? `Dự báo [${velocityMethod}]: WMA=${velStats.wmaVelocity}/ngày${velStats.holtParams ? `, Damped Holt=${velStats.holtParams.holt_7d_avg}/ngày` : ''} ➔ Base=${baseVelocity}/ngày`
             : `Chưa có lịch sử xuất 30d ➔ Tốc độ ước lượng = ${baseVelocity}/ngày`,
           `D_adj = ${baseVelocity} × K_mùa_vụ(${effectiveDemandFactor.toFixed(2)}) [${seasonal.badge}] = ${dailyDemandAdj}/ngày`,
-          `Tồn đang về (IN_TRANSIT) = ${incomingStock} | Chỗ trống kệ = ${shelfFreeCapacity ?? 'Không giới hạn'}${lastImportInfo.qty > 0 ? ` | Lần nhập gần nhất = ${lastImportInfo.qty}` : ''}`,
+          `Safety Stock = ${dynamicSafetyStock} [${ssInfo.method}]`,
+          `Tồn đang về (IN_TRANSIT) = ${incomingStock} | Chỗ trống Zone = ${shelfFreeCapacity ?? 'Không giới hạn'}${lastImportInfo.qty > 0 ? ` | Lần nhập gần nhất = ${lastImportInfo.qty}` : ''}`,
           `NCC #1 (Trọng số đã học): ${bestSup.supplier_name} (${bestSup.total_score}/100 - ${bestSup.reason_tag})`,
           `ROP_động = ⌈(${dailyDemandAdj} × ${bestSup.effective_lead_time}) + ${dynamicSafetyStock}⌉ = ${dynamicROP} ➔ Quyết định: ${autoEval.decision_label}`,
         ],
@@ -1028,6 +1260,29 @@ async function calculateDynamicInventoryRisk({
       },
     };
   });
+
+  // Phân bổ có ràng buộc sức chứa Zone kệ bằng Risk-Prioritized Greedy Allocation
+  const zoneAllocation = allocateZoneShelfCapacity(analyzedProducts, zoneCapMap);
+  for (const prod of analyzedProducts) {
+    const alloc = zoneAllocation.get(prod.product_id);
+    if (alloc) {
+      prod.suggested_qty = alloc.allocated;
+      prod.zone_allocated_qty = alloc.allocated;
+      prod.zone_constrained = alloc.constrained;
+      if (alloc.constrained && prod.decision_mode !== 'HOLD_ORDER') {
+        if (alloc.allocated === 0) {
+          prod.decision_mode = 'HOLD_ORDER';
+          prod.decision_label = 'AI Tự hoãn (Hết chỗ Zone)';
+          prod.quantity_stance = 'BUY_NONE';
+          prod.quantity_stance_label = 'Không mua thêm (0)';
+          prod.decision_reason = `Các SKU khẩn cấp hơn đã chiếm hết sức chứa còn lại của Zone ${prod.category}.`;
+        } else {
+          prod.decision_reason += ` (Đã tối ưu cắt giảm về ${alloc.allocated} đv theo sức chứa còn lại của Zone).`;
+        }
+        prod.xai_trace.steps.push(`Ràng buộc Zone Greedy: cấp ${alloc.allocated}/${prod.raw_suggested_qty} đv (còn lại ${alloc.remainingAfter} chỗ).`);
+      }
+    }
+  }
 
   const top48hRisk = analyzedProducts
     .filter((p) => p.days_to_stockout <= 2.0 || p.risk_level === 'CRITICAL' || p.risk_level === 'OUT_OF_STOCK')
@@ -1077,15 +1332,21 @@ async function executeAutonomousReplenishments({
   const executedReceipts = [];
 
   for (const group of bySup.values()) {
-    const recentAuto = await prismaInstance.importReceipt.findFirst({
+    // Khóa chống trùng 12h chính xác đến cấp (supplier_id, product_id) — không chặn nhầm SKU khác cùng NCC
+    const recentAutoReceipts = await prismaInstance.importReceipt.findMany({
       where: {
         supplier_id: group.supplier_id,
         status: { not: 'CANCELLED' },
         created_at: { gte: cutoff12h },
         note: { contains: '[AI-AUTO]' },
       },
+      select: { details: { select: { product_id: true } } },
     });
-    if (recentAuto) continue;
+    const blockedProductIds = new Set(
+      recentAutoReceipts.flatMap((r) => (r.details || []).map((d) => Number(d.product_id)))
+    );
+    const eligibleItems = group.items.filter((it) => !blockedProductIds.has(Number(it.product_id)));
+    if (eligibleItems.length === 0) continue;
 
     const today = new Date();
     const prefix = `PN${String(today.getFullYear()).slice(-2)}${String(today.getMonth() + 1).padStart(2, '0')}${String(today.getDate()).padStart(2, '0')}`;
@@ -1096,8 +1357,8 @@ async function executeAutonomousReplenishments({
     const seq = last ? parseInt(last.receipt_code.slice(-4), 10) + 1 : 1;
     const receiptCode = `${prefix}${String(Number.isNaN(seq) ? 1 : seq).padStart(4, '0')}`;
 
-    const totalAmount = group.items.reduce((s, it) => s + Number(it.suggested_qty) * Number(it.contract_price || 0), 0);
-    const maxLead = Math.max(1, Math.ceil(Math.max(...group.items.map((it) => Number(it.effective_lead_time || 1)))));
+    const totalAmount = eligibleItems.reduce((s, it) => s + Number(it.suggested_qty) * Number(it.contract_price || 0), 0);
+    const maxLead = Math.max(1, Math.ceil(Math.max(...eligibleItems.map((it) => Number(it.effective_lead_time || 1)))));
 
     const created = await prismaInstance.importReceipt.create({
       data: {
@@ -1111,7 +1372,7 @@ async function executeAutonomousReplenishments({
         note: `[AI-AUTO] Hệ thống AI tự động đặt hàng bổ sung khẩn cấp (${risk.context.scenario.label})`,
         created_by: creatorId,
         details: {
-          create: group.items.map((it) => ({
+          create: eligibleItems.map((it) => ({
             product_id: it.product_id,
             quantity: it.suggested_qty,
             expected_quantity: it.suggested_qty,
@@ -1125,13 +1386,13 @@ async function executeAutonomousReplenishments({
     await prismaInstance.aiFeedbackLog.create({
       data: {
         feature_type: 'AUTONOMOUS_ORDER',
-        product_id: group.items[0].product_id,
+        product_id: eligibleItems[0].product_id,
         supplier_id: group.supplier_id,
         scenario: risk.context.scenario.key,
         user_action: 'AUTO_EXECUTED',
-        recommended_value: String(group.items[0].suggested_qty),
-        final_value: String(group.items[0].suggested_qty),
-        note: `AI tự tạo phiếu ${receiptCode} (${group.items.length} SP) do nguy cấp & độ tin cậy >= 82/100`,
+        recommended_value: String(eligibleItems[0].suggested_qty),
+        final_value: String(eligibleItems[0].suggested_qty),
+        note: `AI tự tạo phiếu ${receiptCode} (${eligibleItems.length} SP) do đạt chốt an toàn >= 82/100`,
         user_id: creatorId,
       },
     }).catch(() => {});
@@ -1202,13 +1463,17 @@ async function generateRunoutForecast({
 
   const trajectories = productsToForecast.map((prod) => {
     let runningStock = prod.current_stock;
+    const sigma = Number(prod.std_daily || 0);
     const dataPoints = [];
     for (const point of timeline) {
+      const band = sigma > 0 ? Math.round(sigma * Math.sqrt(Math.max(0, point.day_index))) : 0;
       dataPoints.push({
         day_index: point.day_index,
         date_str: point.date_str,
         is_weekend: point.is_weekend,
         projected_stock: Math.max(0, Math.round(runningStock)),
+        lower_stock: Math.max(0, Math.round(runningStock - band)),
+        upper_stock: Math.max(0, Math.round(runningStock + band)),
         dynamic_rop: prod.dynamic_rop,
         min_stock: prod.min_stock,
         safety_stock: prod.dynamic_safety_stock,
@@ -1225,6 +1490,10 @@ async function generateRunoutForecast({
       current_stock: prod.current_stock,
       incoming_stock: prod.incoming_stock,
       dynamic_rop: prod.dynamic_rop,
+      dynamic_safety_stock: prod.dynamic_safety_stock,
+      safety_stock_method: prod.safety_stock_method,
+      velocity_method: prod.velocity_method,
+      std_daily: prod.std_daily,
       days_to_stockout: prod.days_to_stockout,
       daily_demand_adj: prod.daily_demand_adj,
       seasonal_badge: prod.seasonal_badge,
@@ -1244,15 +1513,29 @@ async function generateRunoutForecast({
 }
 
 /**
- * Holt's Double Exponential Smoothing với Grid Search (alpha, beta) trên chuỗi ngày huấn luyện
+ * Damped Holt's Double Exponential Smoothing với Grid Search (alpha, beta) trên chuỗi ngày huấn luyện.
+ * Trả về dự báo trung bình trên `horizon` bước tiếp theo (công bằng khi đối chiếu với test trung bình 7 ngày).
  */
-function holtDoubleExpForecast(dailySeries = [], alphas = [0.2, 0.4, 0.6], betas = [0.1, 0.2, 0.3]) {
+function holtDoubleExpForecast(
+  dailySeries = [],
+  alphas = [0.2, 0.4, 0.6],
+  betas = [0.1, 0.2, 0.3],
+  horizon = 7,
+  damping = 0.85
+) {
   if (!Array.isArray(dailySeries) || dailySeries.length < 2) {
     const val = dailySeries?.[0] || 0;
-    return { forecast: Number(val.toFixed(2)), alpha: 0.4, beta: 0.1, train_sse: 0 };
+    return { forecast: Number(val.toFixed(2)), next_day: Number(val.toFixed(2)), alpha: 0.4, beta: 0.1, train_sse: 0 };
   }
 
-  let best = { forecast: dailySeries[dailySeries.length - 1], alpha: 0.4, beta: 0.1, train_sse: Infinity };
+  let best = {
+    forecast: dailySeries[dailySeries.length - 1],
+    next_day: dailySeries[dailySeries.length - 1],
+    alpha: 0.4,
+    beta: 0.1,
+    train_sse: Infinity,
+  };
+  const maxCap = Math.max(10, Math.max(...dailySeries) * 2);
 
   for (const alpha of alphas) {
     for (const beta of betas) {
@@ -1262,18 +1545,30 @@ function holtDoubleExpForecast(dailySeries = [], alphas = [0.2, 0.4, 0.6], betas
 
       for (let t = 1; t < dailySeries.length; t++) {
         const y = dailySeries[t];
-        const yHat = Math.max(0, level + trend);
+        const yHat = Math.max(0, level + damping * trend);
         sse += Math.pow(y - yHat, 2);
-        const nextLevel = alpha * y + (1 - alpha) * (level + trend);
-        const nextTrend = beta * (nextLevel - level) + (1 - beta) * trend;
+        const nextLevel = alpha * y + (1 - alpha) * (level + damping * trend);
+        const nextTrend = beta * (nextLevel - level) + (1 - beta) * damping * trend;
         level = nextLevel;
         trend = nextTrend;
       }
 
-      const nextDay = clamp(level + trend, 0, Math.max(10, Math.max(...dailySeries) * 2));
+      const hSteps = Math.max(1, Number(horizon) || 1);
+      let dampedSum = 0;
+      let phiPow = damping;
+      let horizonSum = 0;
+      for (let h = 1; h <= hSteps; h++) {
+        dampedSum += phiPow;
+        horizonSum += clamp(level + dampedSum * trend, 0, maxCap);
+        phiPow *= damping;
+      }
+      const multiStepAvg = horizonSum / hSteps;
+      const nextDay = clamp(level + damping * trend, 0, maxCap);
+
       if (sse < best.train_sse) {
         best = {
-          forecast: Number(nextDay.toFixed(2)),
+          forecast: Number(multiStepAvg.toFixed(2)),
+          next_day: Number(nextDay.toFixed(2)),
           alpha,
           beta,
           train_sse: Number(sse.toFixed(2)),
@@ -1286,8 +1581,12 @@ function holtDoubleExpForecast(dailySeries = [], alphas = [0.2, 0.4, 0.6], betas
 }
 
 /**
- * Đánh giá Backtesting & Đối chứng 4 mô hình (SMA23, WMA Hold-out, WMA+Trend, Holt alpha/beta)
- * Train 23 ngày -> Test 7 ngày (MAE, RMSE, WAPE, MAPE)
+ * Đánh giá Backtesting & Đối chứng 4 mô hình KHỚP CHÍNH XÁC với Production:
+ * - SMA 23 ngày (Baseline)
+ * - WMA (0.5 / 0.3 / 0.2) — khớp với Động cơ 2
+ * - WMA + TrendFactor
+ * - Damped Holt Double Exp (Grid alpha, beta, φ=0.85, dự báo TB 7 bước tới)
+ * - Adaptive Blend (70% Damped Holt + 30% WMA+Trend)
  */
 async function evaluateForecastModel(prismaInstance = prisma) {
   const now = new Date();
@@ -1321,9 +1620,9 @@ async function evaluateForecastModel(prismaInstance = prisma) {
         product_id: pId,
         product_code: row.product?.product_code || `SP-${pId}`,
         product_name: row.product?.name || 'Sản phẩm',
-        trainQtyRecent: 0,
-        trainQtyOlder: 0,
         trainQty7: 0,
+        trainQty8_15: 0,
+        trainQty16_23: 0,
         testQty7: 0,
         trainDailySeries: new Array(23).fill(0),
       });
@@ -1333,10 +1632,10 @@ async function evaluateForecastModel(prismaInstance = prisma) {
     if (expDate >= d7) {
       entry.testQty7 += qty;
     } else {
-      const daysBeforeTest = Math.floor((d7 - expDate) / 86400000);
-      if (daysBeforeTest <= 7) entry.trainQty7 += qty;
-      if (daysBeforeTest <= 10) entry.trainQtyRecent += qty;
-      else entry.trainQtyOlder += qty;
+      const daysBeforeTest = Math.max(0, Math.floor((d7 - expDate) / 86400000));
+      if (daysBeforeTest <= 6) entry.trainQty7 += qty;
+      else if (daysBeforeTest <= 14) entry.trainQty8_15 += qty;
+      else entry.trainQty16_23 += qty;
       const bucketIdx = clamp(22 - daysBeforeTest, 0, 22);
       entry.trainDailySeries[bucketIdx] += qty;
     }
@@ -1348,41 +1647,49 @@ async function evaluateForecastModel(prismaInstance = prisma) {
     wma: { absSum: 0, sqSum: 0 },
     wmaTrend: { absSum: 0, sqSum: 0 },
     holt: { absSum: 0, sqSum: 0 },
+    adaptive: { absSum: 0, sqSum: 0 },
     actualSum: 0,
   };
 
   for (const p of productMap.values()) {
-    const trainTotal = p.trainQtyRecent + p.trainQtyOlder;
+    const trainTotal = p.trainQty7 + p.trainQty8_15 + p.trainQty16_23;
     if (trainTotal === 0 || p.testQty7 === 0) continue;
 
-    const avgTrainRecent = p.trainQtyRecent / 10;
-    const avgTrainOlder = p.trainQtyOlder / 13;
-    const predictedDaily = Number((0.65 * avgTrainRecent + 0.35 * avgTrainOlder).toFixed(2));
+    // Đúng trọng số 0.5 / 0.3 / 0.2 như Động cơ 2 production
+    const avg7 = p.trainQty7 / 7;
+    const avg8_15 = p.trainQty8_15 / 8;
+    const avg16_23 = p.trainQty16_23 / 8;
+    const wmaDaily = Number((0.5 * avg7 + 0.3 * avg8_15 + 0.2 * avg16_23).toFixed(2));
     const smaDaily = Number((trainTotal / 23).toFixed(2));
-    const tf = avgTrainRecent > 0.05 ? clamp((p.trainQty7 / 7) / avgTrainRecent, 0.75, 1.35) : 1.0;
-    const wmaTrendDaily = Number((predictedDaily * tf).toFixed(2));
-    const holtRes = holtDoubleExpForecast(p.trainDailySeries);
+    const avg15 = (p.trainQty7 + p.trainQty8_15) / 15;
+    const tf = avg15 > 0.05 ? clamp(avg7 / avg15, 0.75, 1.35) : (avg7 > 0 ? 1.15 : 1.0);
+    const wmaTrendDaily = Number((wmaDaily * tf).toFixed(2));
+    const holtRes = holtDoubleExpForecast(p.trainDailySeries, [0.2, 0.4, 0.6], [0.1, 0.2, 0.3], 7, 0.85);
+    const adaptiveDaily = Number((0.7 * holtRes.forecast + 0.3 * wmaTrendDaily).toFixed(2));
 
     const actualDaily = Number((p.testQty7 / 7).toFixed(2));
-    const absErr = Math.abs(actualDaily - predictedDaily);
-    const sqErr = Math.pow(actualDaily - predictedDaily, 2);
+    const absErr = Math.abs(actualDaily - adaptiveDaily);
+    const sqErr = Math.pow(actualDaily - adaptiveDaily, 2);
     const ape = actualDaily > 0 ? Math.min(100, (absErr / actualDaily) * 100) : 0;
 
     benchAgg.actualSum += actualDaily;
     benchAgg.sma.absSum += Math.abs(actualDaily - smaDaily);
     benchAgg.sma.sqSum += Math.pow(actualDaily - smaDaily, 2);
-    benchAgg.wma.absSum += absErr;
-    benchAgg.wma.sqSum += sqErr;
+    benchAgg.wma.absSum += Math.abs(actualDaily - wmaDaily);
+    benchAgg.wma.sqSum += Math.pow(actualDaily - wmaDaily, 2);
     benchAgg.wmaTrend.absSum += Math.abs(actualDaily - wmaTrendDaily);
     benchAgg.wmaTrend.sqSum += Math.pow(actualDaily - wmaTrendDaily, 2);
     benchAgg.holt.absSum += Math.abs(actualDaily - holtRes.forecast);
     benchAgg.holt.sqSum += Math.pow(actualDaily - holtRes.forecast, 2);
+    benchAgg.adaptive.absSum += absErr;
+    benchAgg.adaptive.sqSum += sqErr;
 
     samples.push({
       product_id: p.product_id,
       product_code: p.product_code,
       product_name: p.product_name,
-      predicted_daily: predictedDaily,
+      predicted_daily: adaptiveDaily,
+      wma_daily: wmaDaily,
       wma_trend_daily: wmaTrendDaily,
       holt_daily: holtRes.forecast,
       actual_daily: actualDaily,
@@ -1396,10 +1703,12 @@ async function evaluateForecastModel(prismaInstance = prisma) {
     return {
       evaluated_at: now.toISOString(),
       method: 'Hold-out Time Split (Train: 23d | Test: 7d)',
+      selected_model: 'Adaptive Holt (φ=0.85) + WMA+Trend',
       sample_count: 0,
       mae: 0,
       rmse: 0,
       wape_pct: 0,
+      wape_accuracy_pct: 0,
       mape_pct: 0,
       accuracy_pct: 0,
       status: 'INSUFFICIENT_DATA',
@@ -1409,10 +1718,11 @@ async function evaluateForecastModel(prismaInstance = prisma) {
   }
 
   const n = samples.length;
-  const mae = samples.reduce((s, x) => s + x.abs_error, 0) / n;
-  const rmse = Math.sqrt(samples.reduce((s, x) => s + x.sq_error, 0) / n);
+  const mae = benchAgg.adaptive.absSum / n;
+  const rmse = Math.sqrt(benchAgg.adaptive.sqSum / n);
   const mape = samples.reduce((s, x) => s + x.ape_pct, 0) / n;
-  const wape = benchAgg.actualSum > 0 ? (benchAgg.wma.absSum / benchAgg.actualSum) * 100 : 0;
+  const wape = benchAgg.actualSum > 0 ? (benchAgg.adaptive.absSum / benchAgg.actualSum) * 100 : 0;
+  const wapeAccuracy = Math.max(0, 100 - wape);
   const accuracy = Math.max(0, 100 - mape);
   samples.sort((a, b) => b.actual_daily - a.actual_daily);
 
@@ -1430,19 +1740,22 @@ async function evaluateForecastModel(prismaInstance = prisma) {
 
   return {
     evaluated_at: now.toISOString(),
-    method: 'Hold-out Time Split (Train: 23 ngày trước | Test: 7 ngày gần nhất)',
+    method: 'Hold-out Time Split (Train: 23 ngày trước | Test: TB 7 ngày gần nhất)',
+    selected_model: 'Adaptive Blend (70% Damped Holt + 30% WMA+Trend)',
     sample_count: n,
     mae: Number(mae.toFixed(2)),
     rmse: Number(rmse.toFixed(2)),
     wape_pct: Number(wape.toFixed(1)),
+    wape_accuracy_pct: Number(wapeAccuracy.toFixed(1)),
     mape_pct: Number(mape.toFixed(1)),
     accuracy_pct: Number(accuracy.toFixed(1)),
-    status: wape <= 40 || accuracy >= 75 ? 'HEALTHY' : 'NEEDS_RECALIBRATION',
+    status: wape <= 40 ? 'HEALTHY' : 'NEEDS_RECALIBRATION',
     benchmark_comparison: [
       summarize('sma', 'SMA 23 ngày (Baseline)'),
-      summarize('wma', 'WMA (0.65 / 0.35)'),
+      summarize('wma', 'WMA (0.5 / 0.3 / 0.2)'),
       summarize('wmaTrend', 'WMA + TrendFactor'),
-      summarize('holt', 'Holt Double Exp (Grid alpha, beta)'),
+      summarize('holt', 'Damped Holt (Grid α, β, φ=0.85, 7-step)'),
+      summarize('adaptive', 'Adaptive Blend (Production)'),
     ],
     samples: samples.slice(0, 8),
   };
@@ -1535,6 +1848,9 @@ module.exports = {
   BASE_WEIGHTS,
   resolveScenarioConfig,
   getSeasonalProductRole,
+  computeStdDev,
+  computeDynamicSafetyStock,
+  allocateZoneShelfCapacity,
   computePreferencesFromLogs,
   learnWarehousePreferences,
   getIncomingStockMap,

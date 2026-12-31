@@ -7,7 +7,7 @@
 
 Hệ thống **Smart WMS** tập trung chuyên sâu vào **quản lý tồn kho thông minh và khuyến nghị vận hành kho nội bộ** theo mô hình **một vai trò thống nhất (`admin` — Quản lý kiêm Vận hành kho)**. Toàn bộ quy trình vận hành kho (tạo phiếu nhập, xác nhận hàng về, kiểm nhận QC + QR Code, xuất kho FEFO, trả hàng NCC) được hợp nhất cho tài khoản `admin` thực hiện xuyên suốt, giúp giảm thao tác dư thừa khi vận hành/demo và dồn trọng tâm vào các động cơ AI hỗ trợ ra quyết định.
 
-Hệ thống kết hợp **Mô hình chuỗi thời gian (`WMA + Trend` & `Holt Double Exp`) + `Dynamic ROP`**, **Học tham số thích nghi có điều chuẩn L2 (`Online Pairwise Logistic Regression`)**, **Động cơ tự ra quyết định (`AUTO_ORDER` / `HOLD_ORDER` / `SUGGEST_APPROVAL`)** và **Gemini LLM (`gemini-3-flash-preview` / `gemini-flash-latest`) được dạy chuyên biệt theo miền kho kèm `Rule-based Fallback` tất định**.
+Hệ thống kết hợp **Mô hình thích nghi (`Adaptive Damped Holt φ=0.85` + `WMA+Trend`) + `Statistical Safety Stock (z·σ_d·√LT)` + `Dynamic ROP` + `Zone Greedy Allocation`**, **Học tham số thích nghi có điều chuẩn L2 (`Feature-based Online Pairwise Logistic Regression`)**, **Động cơ tự ra quyết định (`AUTO_ORDER` / `HOLD_ORDER` / `SUGGEST_APPROVAL`)** và **Gemini LLM (`gemini-3-flash-preview` / `gemini-flash-latest`) được dạy chuyên biệt theo miền kho kèm `Guardrails ±30%` & `Rule-based Fallback` tất định**.
 
 ---
 
@@ -87,7 +87,7 @@ Mỗi SKU đi qua 3 chế độ `decision_mode`:
   $$\text{DaysNeeded} = \frac{\text{available\_lot\_stock}}{\max(D,\ 0.05)}, \quad \text{BaseScore} = \text{clamp}\left(\frac{\text{DaysNeeded}/\text{DaysLeft} - 0.5}{2.5},\ 0,\ 1\right)$$
   Cộng thêm hệ số phạt `+0.15` trong mùa mưa cho nhóm nhạy độ ẩm (`HUMIDITY_SENSITIVE`) để phân loại `CRITICAL / HIGH / MEDIUM / LOW`.
 - Phân tầng chính sách theo tổng vòng đời lô (`total_shelf_life_days = expiry_date - mfg_date`):
-  - **Hàng dài hạn (`>= 300 ngày` / `>= 10 tháng`):** Còn `31–90 ngày` (~3 tháng cuối) tự đề xuất giảm nhẹ **`5%`** (vd thùng sữa UHT 500.000đ giảm 25.000đ); sát hạn hơn nâng dần lên `15%` (`16–30d`), `30%` (`8–15d`), `40%` (`1–7d`).
+  - **Hàng dài hạn (`>= 300 ngày` / `>= 10 tháng`):** Còn `31–90 ngày` (~3 tháng cuối) tự đề xuất giảm nhẹ **`5%`** (vd thùng sữa UHT giá hợp đồng `400.000đ` giảm `20.000đ`, giá niêm yết `500.000đ`); sát hạn hơn nâng dần lên `15%` (`16–30d`), `30%` (`8–15d`), `40%` (`1–7d`).
   - **Hàng ngắn hạn (`< 300 ngày` / `< 10 tháng`):** Nhóm nhạy cảm (bánh quy 5 tháng, snack 4 tháng) áp mã `OWNER_DECIDE` — **để chủ kho chủ động quyết định `%` giảm giá** trực tiếp trên giao diện `/dashboard/alerts`.
   - **Đã quá hạn (`<= 0 ngày`):** Gắn `DISPOSE`, khóa xuất bán và yêu cầu tiêu hủy.
   - Hỗ trợ **chỉnh tay HSD từng lô (`PATCH /api/inventory/lots/:detailId/expiry`)** và **chỉnh tay `%` giảm giá** trước khi tạo phiếu xuất xả / trả NCC.
@@ -122,7 +122,7 @@ wms-logistics-system/
 │   │   ├── schema.prisma                      # Neon PostgreSQL Schema (role mặc định: admin)
 │   │   ├── seed.js                            # Seed 1 tài khoản admin, 22 SP (3 nhóm), 9 NCC, 6 kệ / 3 Zones
 │   │   └── seed_demo_ai.js                    # Seed lịch sử xuất/nhập, PN_IN_TRANSIT_01 & ai_feedback_logs
-│   └── __tests__/stockValidation.test.js      # Bộ Unit Test Jest (22/22 test cases)
+│   └── __tests__/stockValidation.test.js      # Bộ Unit Test Jest (26/26 test cases)
 └── frontend/
     └── src/
         ├── lib/api.js                         # Axios client (mặc định http://localhost:5001/api) + JWT refresh
@@ -167,7 +167,7 @@ npm install
 npx prisma generate
 npx prisma db seed
 npm run db:seed-demo
-npm test        # Chạy Jest Unit Test (22/22 tests trong __tests__/stockValidation.test.js)
+npm test        # Chạy Jest Unit Test (26/26 tests trong __tests__/stockValidation.test.js)
 npm run dev
 ```
 
