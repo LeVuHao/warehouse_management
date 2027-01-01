@@ -1,7 +1,7 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
-import { Activity, FileSpreadsheet, Loader2, PackageSearch, Search, Warehouse } from 'lucide-react';
+import { Fragment, useCallback, useEffect, useState } from 'react';
+import { Activity, ChevronDown, ChevronRight, FileSpreadsheet, Loader2, PackageSearch, Search, Warehouse } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import api from '@/lib/api';
 import { useScenarioStore } from '@/store/useScenarioStore';
@@ -21,6 +21,34 @@ export default function InventoryPage() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [lowStockOnly, setLowStockOnly] = useState(false);
+  const [expandedProductId, setExpandedProductId] = useState(null);
+  const [lotsByProduct, setLotsByProduct] = useState({});
+  const [loadingLotsId, setLoadingLotsId] = useState(null);
+
+  const toggleProductLots = async (productId) => {
+    if (expandedProductId === productId) {
+      setExpandedProductId(null);
+      return;
+    }
+    setExpandedProductId(productId);
+    if (lotsByProduct[productId]) return;
+    setLoadingLotsId(productId);
+    try {
+      const res = await api.get(`/inventory/lots/${productId}`);
+      setLotsByProduct((prev) => ({ ...prev, [productId]: res.data?.lots || [] }));
+    } catch (error) {
+      console.error('Failed to load product lots:', error);
+      setLotsByProduct((prev) => ({ ...prev, [productId]: [] }));
+    } finally {
+      setLoadingLotsId(null);
+    }
+  };
+
+  const formatDateVN = (value) => {
+    if (!value) return '—';
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleDateString('vi-VN');
+  };
 
   const loadInventory = useCallback(async () => {
     setLoading(true);
@@ -143,6 +171,7 @@ export default function InventoryPage() {
             <table className="w-full text-left text-sm">
               <thead className="bg-slate-50 text-xs uppercase tracking-wider text-slate-600">
                 <tr>
+                  <th className="w-10 px-3 py-4"></th>
                   <th className="px-4 py-4">Mã SP</th>
                   <th className="px-4 py-4">Tên sản phẩm</th>
                   <th className="px-4 py-4">Danh mục</th>
@@ -156,6 +185,8 @@ export default function InventoryPage() {
                 {filteredInventory.map((item) => {
                   const isLow = Number(item.current_stock || 0) < Number(item.min_stock || 0);
                   const riskCfg = RISK_STYLES[item.risk_level] || RISK_STYLES.SAFE;
+                  const isExpanded = expandedProductId === item.product_id;
+                  const productLots = lotsByProduct[item.product_id] || [];
                   const dtsText =
                     item.days_to_stockout >= 999
                       ? 'Ổn định dài hạn'
@@ -164,40 +195,134 @@ export default function InventoryPage() {
                       : `Cạn sau ~${item.days_to_stockout} ngày`;
 
                   return (
-                    <tr key={item.product_id} className="border-t border-slate-100 hover:bg-slate-50/70">
-                      <td className="px-4 py-4 font-mono text-xs font-semibold text-cyan-700">{item.product_code}</td>
-                      <td className="px-4 py-4">
-                        <div className="font-semibold text-slate-800">{item.product_name}</div>
-                        <div className="text-xs text-slate-400">ĐVT: {item.unit || '-'}</div>
-                      </td>
-                      <td className="px-4 py-4 text-slate-500 text-xs">{item.category || '-'}</td>
-                      <td className="px-4 py-4 text-right text-xs text-slate-600">
-                        <div>+{formatNumber(item.total_imported)}</div>
-                        <div className="text-slate-400">-{formatNumber(item.total_exported)}</div>
-                      </td>
-                      <td className="px-4 py-4 text-right">
-                        <span className={`font-bold ${isLow ? 'text-red-600' : 'text-emerald-600'}`}>
-                          {formatNumber(item.current_stock)}
-                        </span>
-                        <span className="text-xs text-slate-400"> / {formatNumber(item.min_stock)}</span>
-                      </td>
-                      <td className="px-4 py-4 text-right text-xs">
-                        <div className="font-semibold text-indigo-700">ROP: {formatNumber(item.dynamic_rop ?? item.min_stock)}</div>
-                        <div className="text-slate-500">~{item.daily_demand_adj ?? 0} {item.unit}/ngày</div>
-                      </td>
-                      <td className="px-4 py-4">
-                        <div className="flex flex-col items-start gap-1">
-                          <span className={`inline-block rounded-full border px-2 py-0.5 text-[11px] font-bold ${riskCfg.cls}`}>
-                            {riskCfg.label} • {dtsText}
+                    <Fragment key={item.product_id}>
+                      <tr
+                        onClick={() => toggleProductLots(item.product_id)}
+                        className="cursor-pointer border-t border-slate-100 hover:bg-slate-50/90 transition"
+                        title="Bấm để xem chi tiết từng lô (NSX, HSD, số lượng)"
+                      >
+                        <td className="px-3 py-4 text-slate-400">
+                          {isExpanded ? <ChevronDown className="h-4 w-4 text-cyan-600" /> : <ChevronRight className="h-4 w-4" />}
+                        </td>
+                        <td className="px-4 py-4 font-mono text-xs font-semibold text-cyan-700">{item.product_code}</td>
+                        <td className="px-4 py-4">
+                          <div className="font-semibold text-slate-800">{item.product_name}</div>
+                          <div className="text-xs text-slate-400">ĐVT: {item.unit || '-'} • Bấm xem từng lô / NSX–HSD</div>
+                        </td>
+                        <td className="px-4 py-4 text-slate-500 text-xs">{item.category || '-'}</td>
+                        <td className="px-4 py-4 text-right text-xs text-slate-600">
+                          <div>+{formatNumber(item.total_imported)}</div>
+                          <div className="text-slate-400">-{formatNumber(item.total_exported)}</div>
+                        </td>
+                        <td className="px-4 py-4 text-right">
+                          <span className={`font-bold ${isLow ? 'text-red-600' : 'text-emerald-600'}`}>
+                            {formatNumber(item.current_stock)}
                           </span>
-                          {item.seasonal_badge && item.seasonal_badge !== 'Tiêu chuẩn' && (
-                            <span className="inline-block rounded bg-sky-50 px-2 py-0.5 text-[10.5px] font-medium text-sky-700 border border-sky-200">
-                              {item.seasonal_badge}
+                          <span className="text-xs text-slate-400"> / {formatNumber(item.min_stock)}</span>
+                        </td>
+                        <td className="px-4 py-4 text-right text-xs">
+                          <div className="font-semibold text-indigo-700">ROP: {formatNumber(item.dynamic_rop ?? item.min_stock)}</div>
+                          <div className="text-slate-500">~{item.daily_demand_adj ?? 0} {item.unit}/ngày</div>
+                        </td>
+                        <td className="px-4 py-4">
+                          <div className="flex flex-col items-start gap-1">
+                            <span className={`inline-block rounded-full border px-2 py-0.5 text-[11px] font-bold ${riskCfg.cls}`}>
+                              {riskCfg.label} • {dtsText}
                             </span>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
+                            {item.seasonal_badge && item.seasonal_badge !== 'Tiêu chuẩn' && (
+                              <span className="inline-block rounded bg-sky-50 px-2 py-0.5 text-[10.5px] font-medium text-sky-700 border border-sky-200">
+                                {item.seasonal_badge}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+
+                      {isExpanded && (
+                        <tr className="bg-slate-50/70">
+                          <td colSpan={8} className="px-6 py-4">
+                            <div className="rounded-xl border border-cyan-200/80 bg-white p-4 shadow-xs">
+                              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                                <h3 className="text-xs font-bold uppercase tracking-wider text-cyan-800">
+                                  Chi tiết từng lô — {item.product_code} ({item.product_name})
+                                </h3>
+                                <span className="text-xs text-slate-500">
+                                  Hiển thị chuẩn FEFO (lô hết hạn sớm nhất ở trên)
+                                </span>
+                              </div>
+
+                              {loadingLotsId === item.product_id ? (
+                                <div className="flex items-center gap-2 py-4 text-xs text-slate-500">
+                                  <Loader2 className="h-4 w-4 animate-spin text-cyan-500" />
+                                  Đang tải danh sách lô hàng...
+                                </div>
+                              ) : productLots.length === 0 ? (
+                                <p className="py-2 text-xs text-slate-500">Sản phẩm này chưa có lô nhập hoàn tất nào.</p>
+                              ) : (
+                                <div className="overflow-x-auto">
+                                  <table className="w-full text-left text-xs">
+                                    <thead className="bg-slate-50 text-slate-500">
+                                      <tr>
+                                        <th className="px-3 py-2">Mã lô</th>
+                                        <th className="px-3 py-2">NCC</th>
+                                        <th className="px-3 py-2 text-right">Còn khả dụng / Nhập</th>
+                                        <th className="px-3 py-2">Ngày SX (NSX)</th>
+                                        <th className="px-3 py-2">Hạn SD (HSD)</th>
+                                        <th className="px-3 py-2">Tổng hạn</th>
+                                        <th className="px-3 py-2 text-right">Còn lại</th>
+                                        <th className="px-3 py-2">Chính sách AI cho lô này</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100">
+                                      {productLots.map((lot) => {
+                                        const rule = lot.discount_rule;
+                                        const daysLeft = lot.days_until_expiry;
+                                        const isExpired = daysLeft !== null && daysLeft <= 0;
+                                        const isSoon = daysLeft !== null && daysLeft > 0 && daysLeft <= 90;
+                                        return (
+                                          <tr key={lot.lot_id} className={isExpired ? 'bg-red-50/60' : isSoon ? 'bg-amber-50/50' : ''}>
+                                            <td className="px-3 py-2 font-mono font-semibold text-slate-700">{lot.batch_code}</td>
+                                            <td className="px-3 py-2 text-slate-600">{lot.supplier_name || '—'}</td>
+                                            <td className="px-3 py-2 text-right">
+                                              <span className="font-bold text-slate-800">{formatNumber(lot.available_lot_stock)}</span>
+                                              <span className="text-slate-400"> / {formatNumber(lot.import_qty)} {item.unit}</span>
+                                            </td>
+                                            <td className="px-3 py-2 text-slate-600">{formatDateVN(lot.mfg_date)}</td>
+                                            <td className="px-3 py-2 font-semibold text-slate-800">{formatDateVN(lot.expiry_date)}</td>
+                                            <td className="px-3 py-2 text-slate-600">
+                                              {rule?.shelf_life_months ? `${rule.shelf_life_months} tháng` : '—'}
+                                            </td>
+                                            <td className={`px-3 py-2 text-right font-bold ${isExpired ? 'text-red-600' : isSoon ? 'text-amber-700' : 'text-emerald-700'}`}>
+                                              {daysLeft === null ? '—' : isExpired ? `Quá ${Math.abs(daysLeft)}d` : `${daysLeft} ngày`}
+                                            </td>
+                                            <td className="px-3 py-2">
+                                              {rule ? (
+                                                <span className={`inline-block rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                                                  rule.action_type === 'DISPOSE'
+                                                    ? 'bg-red-100 text-red-700'
+                                                    : rule.owner_decide_discount
+                                                    ? 'bg-purple-100 text-purple-700'
+                                                    : rule.discount_pct > 0
+                                                    ? 'bg-amber-100 text-amber-800'
+                                                    : 'bg-emerald-50 text-emerald-700'
+                                                }`}>
+                                                  {rule.discount_pct > 0 ? `Giảm ${rule.discount_pct}% — ` : ''}
+                                                  {rule.policy_label}
+                                                </span>
+                                              ) : '—'}
+                                            </td>
+                                          </tr>
+                                        );
+                                      })}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
                   );
                 })}
               </tbody>

@@ -139,20 +139,55 @@ exports.getProductLots = async (req, res) => {
     if (!productId) return res.status(400).json({ error: 'productId không hợp lệ.' });
 
     const lots = await prisma.$queryRaw`
-      SELECT "lot_id"::int,
-             COALESCE("batch_code", 'LOT-' || regexp_replace("receipt_code", '^PN', '') || '-' || "lot_id"::text) AS "batch_code",
-             "expiry_date", "import_date", "supplier_id"::int,
-             "import_qty"::int, "exported_qty"::int, "current_lot_stock"::int,
-             "available_lot_stock"::int, "unit_price"::float, "receipt_code"
-      FROM "v_lot_stock"
-      WHERE "product_id" = ${productId}
-      ORDER BY "expiry_date" ASC NULLS LAST, "import_date" ASC
+      SELECT vls."lot_id"::int,
+             COALESCE(vls."batch_code", 'LOT-' || regexp_replace(vls."receipt_code", '^PN', '') || '-' || vls."lot_id"::text) AS "batch_code",
+             id_raw."mfg_date",
+             vls."expiry_date",
+             vls."import_date",
+             vls."supplier_id"::int,
+             s."name" AS "supplier_name",
+             vls."import_qty"::int,
+             vls."exported_qty"::int,
+             vls."current_lot_stock"::int,
+             vls."available_lot_stock"::int,
+             vls."unit_price"::float,
+             vls."receipt_code",
+             CASE
+               WHEN vls."expiry_date" IS NOT NULL
+               THEN GREATEST(0, (vls."expiry_date" - COALESCE(id_raw."mfg_date", vls."import_date")))::int
+               ELSE NULL
+             END AS "total_shelf_life_days",
+             CASE
+               WHEN vls."expiry_date" IS NOT NULL
+               THEN (vls."expiry_date" - CURRENT_DATE)::int
+               ELSE NULL
+             END AS "days_until_expiry"
+      FROM "v_lot_stock" vls
+      JOIN "import_details" id_raw ON id_raw."id" = vls."lot_id"
+      LEFT JOIN "suppliers" s ON s."id" = vls."supplier_id"
+      WHERE vls."product_id" = ${productId}
+      ORDER BY vls."expiry_date" ASC NULLS LAST, vls."import_date" ASC
     `;
+
+    const enrichedLots = lots.map((lot) => {
+      const base = serializeRow(lot);
+      const discRule =
+        base.days_until_expiry !== null && base.days_until_expiry !== undefined
+          ? computeExpiryDiscountRule({
+              days_until_expiry: Number(base.days_until_expiry),
+              total_shelf_life_days: Number(base.total_shelf_life_days || 365),
+            })
+          : null;
+      return {
+        ...base,
+        discount_rule: discRule,
+      };
+    });
 
     return res.json({
       product_id: productId,
-      lots: lots.map(serializeRow),
-      total: lots.length,
+      lots: enrichedLots,
+      total: enrichedLots.length,
     });
   } catch (error) {
     console.error('Error fetching product lots:', error);
@@ -328,11 +363,15 @@ exports.getAlerts = async (req, res) => {
     const expired = await prisma.$queryRaw`
       SELECT vls.lot_id::int, vls.product_id::int, vls.product_code, vls.product_name,
              COALESCE(vls.batch_code, 'LOT-' || regexp_replace(vls.receipt_code, '^PN', '') || '-' || vls.lot_id::text) AS batch_code,
-             vls.expiry_date, vls.current_lot_stock::int,
+             id_raw.mfg_date,
+             vls.expiry_date,
+             GREATEST(0, (vls.expiry_date - COALESCE(id_raw.mfg_date, vls.import_date)))::int AS total_shelf_life_days,
+             vls.current_lot_stock::int,
              vls.available_lot_stock::int, vls.unit, vls.supplier_id::int,
              (vls.expiry_date - CURRENT_DATE)::int AS days_until_expiry,
              p.min_days_to_sell::int, p.expiry_warning_days::int
       FROM v_lot_stock vls
+      JOIN import_details id_raw ON id_raw.id = vls.lot_id
       JOIN products p ON p.id = vls.product_id
       WHERE vls.expiry_date IS NOT NULL
         AND vls.expiry_date < CURRENT_DATE
@@ -372,15 +411,19 @@ exports.getAlerts = async (req, res) => {
       generated_at: now.toISOString(),
       low_stock: lowStock,
       expiring_soon: expiringSoon,
-      expired: expired.map(r => ({
-        ...Object.fromEntries(Object.entries(r).map(([k, v]) => {
+      expired: expired.map(r => {
+        const mapped = Object.fromEntries(Object.entries(r).map(([k, v]) => {
           if (v instanceof Date) return [k, v.toISOString().split('T')[0]];
           if (typeof v === 'bigint') return [k, Number(v)];
           return [k, v];
-        })),
-        risk_level: 'EXPIRED',
-        risk_color: 'red',
-      })),
+        }));
+        return {
+          ...mapped,
+          shelf_life_months: mapped.total_shelf_life_days ? Number((Number(mapped.total_shelf_life_days) / 30).toFixed(1)) : null,
+          risk_level: 'EXPIRED',
+          risk_color: 'red',
+        };
+      }),
       slow_moving: slowMoving.map(r => ({
         ...Object.fromEntries(Object.entries(r).map(([k, v]) => {
           if (v instanceof Date) return [k, v.toISOString().split('T')[0]];

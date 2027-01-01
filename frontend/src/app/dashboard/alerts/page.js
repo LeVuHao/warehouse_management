@@ -261,7 +261,7 @@ export default function AlertsPage() {
       <table className="w-full text-left text-sm">
         <thead className="bg-slate-50 text-sm text-slate-600">
           <tr>
-            {['Mã SP', 'Tên sản phẩm', 'Mã lô', 'Ngày hết hạn', 'Còn lại (ngày)', 'Tốc độ bán/ngày', 'Cần (ngày) để bán hết', 'Mức độ rủi ro', 'Chỉ số rủi ro'].map(col => (
+            {['Mã SP', 'Tên sản phẩm', 'Mã lô', 'NSX / HSD (Chỉnh tay)', 'Còn lại (ngày)', 'Tốc độ bán/ngày', 'Cần (ngày) để bán hết', 'Mức độ rủi ro', 'Chỉ số rủi ro'].map(col => (
               <th key={col} className="px-4 py-4 whitespace-nowrap">{col}</th>
             ))}
           </tr>
@@ -303,19 +303,25 @@ export default function AlertsPage() {
                     </button>
                   </div>
                 ) : (
-                  <div className="flex items-center gap-1.5">
-                    <span>{item.expiry_date ? new Date(item.expiry_date).toLocaleDateString('vi-VN') : '—'}</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingLotId(item.lot_id);
-                        setEditingExpiryValue(item.expiry_date ? String(item.expiry_date).slice(0, 10) : '');
-                      }}
-                      className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-cyan-700"
-                      title="Chỉnh tay hạn sử dụng"
-                    >
-                      <Edit3 className="h-3.5 w-3.5" />
-                    </button>
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-semibold">{item.expiry_date ? new Date(item.expiry_date).toLocaleDateString('vi-VN') : '—'}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingLotId(item.lot_id);
+                          setEditingExpiryValue(item.expiry_date ? String(item.expiry_date).slice(0, 10) : '');
+                        }}
+                        className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-cyan-700"
+                        title="Chỉnh tay hạn sử dụng"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      NSX: {item.mfg_date ? new Date(item.mfg_date).toLocaleDateString('vi-VN') : '—'}
+                      {item.shelf_life_months ? ` • Hạn ${item.shelf_life_months} tháng` : ''}
+                    </div>
                   </div>
                 )}
               </td>
@@ -420,19 +426,25 @@ export default function AlertsPage() {
                     </button>
                   </div>
                 ) : (
-                  <div className="flex items-center gap-1.5">
-                    <span>{item.expiry_date ? new Date(item.expiry_date).toLocaleDateString('vi-VN') : '—'}</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingLotId(item.lot_id);
-                        setEditingExpiryValue(item.expiry_date ? String(item.expiry_date).slice(0, 10) : '');
-                      }}
-                      className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-cyan-700"
-                      title="Chỉnh tay hạn sử dụng"
-                    >
-                      <Edit3 className="h-3.5 w-3.5" />
-                    </button>
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-semibold">{item.expiry_date ? new Date(item.expiry_date).toLocaleDateString('vi-VN') : '—'}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingLotId(item.lot_id);
+                          setEditingExpiryValue(item.expiry_date ? String(item.expiry_date).slice(0, 10) : '');
+                        }}
+                        className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-cyan-700"
+                        title="Chỉnh tay hạn sử dụng"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      NSX: {item.mfg_date ? new Date(item.mfg_date).toLocaleDateString('vi-VN') : '—'}
+                      {item.shelf_life_months ? ` • Hạn ${item.shelf_life_months} tháng` : ''}
+                    </div>
                   </div>
                 )}
               </td>
