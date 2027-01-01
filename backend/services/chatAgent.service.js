@@ -429,7 +429,7 @@ PHẠM VI NGHIÊM NGẶT: Chỉ tư vấn nghiệp vụ Quản lý Kho (nhập b
       )}
 - Lô cận hạn (30 ngày): ${JSON.stringify(expiringLots.slice(0, 5))}
 - Kết quả tra cứu SP: ${JSON.stringify(searchResults.slice(0, 4))}
-- Backtesting 7d (n=${backtest.sample_count}, mô hình chính: ${backtest.selected_model || 'Adaptive Holt + WMA+Trend'}): MAE=${backtest.mae}, RMSE=${backtest.rmse}, WAPE=${backtest.wape_pct ?? 'N/A'}% | Đối chứng: ${benchmarkNote || 'N/A'} | Feedback Acceptance=${feedbackStats.acceptance_rate_pct}%
+- Backtesting 7d (n=${backtest.sample_count}, mô hình chính: ${backtest.selected_model || 'WMA + TrendFactor'}): MAE=${backtest.mae}, RMSE=${backtest.rmse}, WAPE=${backtest.wape_pct ?? 'N/A'}% | Đối chứng: ${benchmarkNote || 'N/A'} | Feedback Acceptance=${feedbackStats.acceptance_rate_pct}%
 
 --- NGỮ CẢNH MÙA VỤ ---
 - Kịch bản: ${externalContext.scenario_title} | ${externalContext.weather_briefing}
@@ -511,7 +511,7 @@ Yêu cầu trả lời ngắn gọn, súc tích bằng tiếng Việt (Markdown)
 
     return {
       reply: `🧠 **Báo cáo Mô hình AI Khuyến nghị [Kịch bản: ${externalContext.scenario_title}]:**\n\n` +
-        `• **Thuật toán dự báo & Xếp hạng:** ${backtest.selected_model || 'Adaptive Holt (φ=0.85) + WMA+Trend'} + Statistical Safety Stock (z·σ_d·√LT) + Dynamic ROP + Multi-Criteria Supplier Scoring.\n` +
+        `• **Thuật toán dự báo & Xếp hạng:** ${backtest.selected_model || 'WMA + TrendFactor (0.5/0.3/0.2)'} + Statistical Safety Stock (z·σ_d·√LT) + Dynamic ROP + Multi-Criteria Supplier Scoring.\n` +
         `• **Backtesting (Train 23 ngày ➔ Test 7 ngày cuối, n=${backtest.sample_count}):**\n` +
         `  - WAPE: **${backtest.wape_pct}%** (độ chính xác theo WAPE: **${backtest.wape_accuracy_pct ?? Math.max(0, 100 - (backtest.wape_pct || 0)).toFixed(1)}%**) | MAE: **${backtest.mae}** đv/ngày | RMSE: **${backtest.rmse}**\n` +
         `• **Tỷ lệ chấp nhận khuyến nghị (Human Feedback):** **${feedbackStats.acceptance_rate_pct}%** (${feedbackStats.accepted_count}/${feedbackStats.accepted_count + feedbackStats.modified_count + feedbackStats.rejected_count} tương tác người dùng)\n\n` +
@@ -601,7 +601,7 @@ Yêu cầu trả lời ngắn gọn, súc tích bằng tiếng Việt (Markdown)
         `• Tổng danh mục hàng hóa: **${overview.total_products} sản phẩm** | **${overview.total_suppliers} NCC**\n` +
         `• Cảnh báo tồn thấp: **${overview.low_stock_count} mặt hàng** | Nguy cơ đứt gãy 48h: **${riskAnalysis.top_48h_risk.length} SP**\n` +
         `• Cảnh báo hạn dùng: **${overview.expiring_lots_count} lô hàng** cận date trong 30 ngày\n` +
-        `• Sai số dự báo (Backtest 7d, ${backtest.selected_model || 'Adaptive Holt + WMA+Trend'}): **WAPE ${backtest.wape_pct}%** | **MAE ${backtest.mae}** đv/ngày | **RMSE ${backtest.rmse}**\n\n` +
+        `• Sai số dự báo (Backtest 7d, ${backtest.selected_model || 'WMA + TrendFactor'}): **WAPE ${backtest.wape_pct}%** | **MAE ${backtest.mae}** đv/ngày | **RMSE ${backtest.rmse}**\n\n` +
         `🌦️ **Điểm tin thời tiết & vận tải:** ${externalContext.weather_briefing}`,
       engine_used: 'rule-based-fallback',
       actions,

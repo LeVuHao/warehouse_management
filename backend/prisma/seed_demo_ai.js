@@ -56,7 +56,11 @@ async function seedDemoAI() {
     let total = 0;
     const detailsData = items.map((it, idx) => {
       const p = it.product;
-      const loc = locations.find((l) => l.zone === p.category) || locations[0];
+      const zoneLocs = locations
+        .filter((l) => l.zone === p.category)
+        .sort((a, b) => a.location_code.localeCompare(b.location_code));
+      // Chia đều lô nhập sang cả kệ A và kệ B trong cùng Zone để không dồn quá tải kệ A
+      const loc = zoneLocs.length > 0 ? zoneLocs[(p.id + idx) % zoneLocs.length] : locations[0];
       const price = Number(it.price ?? p.supplier_prices[0]?.contract_price ?? p.unit_price ?? 50000);
       const rejected = Math.round(it.qty * rejectRatio);
       const accepted = Math.max(1, it.qty - rejected);

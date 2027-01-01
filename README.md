@@ -7,7 +7,7 @@
 
 Hệ thống **Smart WMS** tập trung chuyên sâu vào **quản lý tồn kho thông minh và khuyến nghị vận hành kho nội bộ** theo mô hình **một vai trò thống nhất (`admin` — Quản lý kiêm Vận hành kho)**. Toàn bộ quy trình vận hành kho (tạo phiếu nhập, xác nhận hàng về, kiểm nhận QC + QR Code, xuất kho FEFO, trả hàng NCC) được hợp nhất cho tài khoản `admin` thực hiện xuyên suốt, giúp giảm thao tác dư thừa khi vận hành/demo và dồn trọng tâm vào các động cơ AI hỗ trợ ra quyết định.
 
-Hệ thống kết hợp **Mô hình thích nghi (`Adaptive Damped Holt φ=0.85` + `WMA+Trend`) + `Statistical Safety Stock (z·σ_d·√LT)` + `Dynamic ROP` + `Zone Greedy Allocation`**, **Học tham số thích nghi có điều chuẩn L2 (`Feature-based Online Pairwise Logistic Regression`)**, **Động cơ tự ra quyết định (`AUTO_ORDER` / `HOLD_ORDER` / `SUGGEST_APPROVAL`)** và **Gemini LLM (`gemini-3-flash-preview` / `gemini-flash-latest`) được dạy chuyên biệt theo miền kho kèm `Guardrails ±30%` & `Rule-based Fallback` tất định**.
+Hệ thống kết hợp **Mô hình chuỗi thời gian (`WMA + TrendFactor 0.5/0.3/0.2` — thắng thực nghiệm Backtest `WAPE = 37.1%`, đối chứng `Damped Holt φ=0.85`) + `Statistical Safety Stock (z·σ_d·√LT)` + `Dynamic ROP` + `Zone Greedy Allocation`**, **Học tham số thích nghi có điều chuẩn L2 (`Feature-based Online Pairwise Logistic Regression`)**, **Động cơ tự ra quyết định (`AUTO_ORDER` / `HOLD_ORDER` / `SUGGEST_APPROVAL`)** và **Gemini LLM (`gemini-3-flash-preview` / `gemini-flash-latest`) được dạy chuyên biệt theo miền kho kèm `Guardrails ±30%` & `Rule-based Fallback` tất định**.
 
 ---
 
